@@ -21,7 +21,7 @@ from quant_mcp.catalog import Catalog
 from quant_mcp.function_host import FunctionHost
 from quant_mcp.knowledge import load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, new_task_id, timestamp
-from quant_mcp.scripts import case_path, execute, interpreter_imports, load_scripts, make_case, parse_script, save
+from quant_mcp.scripts import case_path, execute, load_scripts, make_case, parse_script, save
 from quant_mcp.tracing import operation, set_outcome
 from quant_mcp.values import differences, plain
 from quant_mcp.agent.model import instrument_model, restore_model
@@ -31,7 +31,12 @@ HELPER_NAMES = frozenset({"final_answer", "write_artifact", "read_written_artifa
                           "search_tools", "describe_tool", "read_knowledge", "save_script_draft"})
 
 INSTRUCTIONS = """Solve the request by composing the registered functions in Python.
-Work in this order:
+First decide whether the request is complete. If a choice that changes the answer is
+missing (a strike, expiry, volume, size of a shock, which portfolio) and no tool,
+knowledge file or convention gives it, do not choose one yourself, not even as an
+"indicative" assumption: answer 'needs_input' at once and list everything you need.
+Do use documented defaults, and details that tools can look up; state them in assumptions.
+Then work in this order:
 1. Check the approved scripts, if any are listed. They are tested and reviewed: call
    one like a function when it fits the request, after reading its "Not for" note. Use
    it inside your own code when it covers part of the request. If a close one does not
@@ -48,11 +53,16 @@ missing domain algorithms.
 Function results are JSON-compatible values. Load rows into pandas to clean, join and
 aggregate them, and convert nothing by hand: DataFrames and numpy values are accepted
 as tool arguments and in final_answer. Print only small summaries such as shape, head()
-or totals, never whole tables, because everything printed is read by the model. Repair errors using tool observations.
+or totals, never whole tables, because everything printed is read by the model. Repair
+errors using tool observations. The interpreter has no yield, match, nonlocal or := and
+cannot open files; df.to_csv(index=False) returns text for write_artifact.
 Use write_artifact to save reports (UTF-8 text or base64 binary); inspect your saved
 reports with read_written_artifact. Only these helpers write/read task output files.
+Every reply needs one <code> block: text without code wastes a step, also at the end.
 End with final_answer containing a dictionary:
 {"task_type": "analysis", "summary": "...", "metrics": {}, "assumptions": []}.
+Start the summary with the direct answer and keep it under about 100 words. Put in
+metrics what was asked for, under the names the user gave. Use only these four keys.
 Analysis requires at least one successful registered function call. Compute the
 reported values from the actual results. Artifacts are attached automatically.
 For greetings or conceptual questions use task_type='no_action', and base
@@ -176,8 +186,8 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             raise ValueError("Call a registered function successfully before claiming analysis completion")
         if answer.task_type == "no_action" and calls:
             raise ValueError("Use an analysis, needs_input or unsupported answer after executing functions")
-        if answer.task_type != "analysis" and answer.metrics:
-            raise ValueError("Only an analysis answer can report calculated metrics")
+        if answer.task_type != "analysis":
+            answer.metrics = {}  # Only an analysis reports calculated metrics.
         if save_script and answer.task_type == "analysis" and not drafts:
             raise ValueError("Call save_script_draft successfully before the final answer")
         json.dumps(answer.model_dump(mode="json"), allow_nan=False)
@@ -188,6 +198,7 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         from smolagents import CodeAgent, Tool, tool
         from smolagents.memory import ActionStep
         from smolagents.monitoring import AgentLogger
+        from quant_mcp.interpreter import STANDARD_IMPORTS, Interpreter
 
         knowledge = load_knowledge(knowledge_dirs)
         scripts, withheld = load_scripts(scripts_dir, functions, HELPER_NAMES)
@@ -340,9 +351,11 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                 name: A valid Python identifier, e.g. var_change_by_desk.
                 category: Lowercase category, e.g. risk or analytics/pricing.
                 description: One sentence on what the script calculates.
-                code: Python source with imports and a typed function run(...) that returns a dictionary.
+                code: Python source with a function such as run(trader: str, as_of: str) -> dict.
+                    Every argument needs a type.
                 arguments: The run arguments that describe the current request.
-                expected: What run must return for them, built from the results you already checked.
+                expected: The numbers you already checked, under the keys that run returns. Leave
+                    out notes and labels; run may return more than this.
                 use_when: Typical questions it answers.
                 not_for: Similar questions it must not be used for.
             """
@@ -353,9 +366,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             if name in registry or name in HELPER_NAMES:
                 raise ValueError(f"{name} is the name of a tool; choose another name")
             result = execute(script, arguments, registry, agent_imports, remaining())
-            problems = differences(plain(expected), result)
+            problems = [line for line in differences(plain(expected), result) if not line.endswith(" is new")]
             if problems:
-                raise ValueError("The script does not reproduce the expected result: " + "; ".join(problems[:10]))
+                raise ValueError("run does not return the expected result: " + "; ".join(problems[:10]))
             path = workspace / "outputs/scripts" / f"{name}.py"
             save(path, script, make_case(script, arguments, result, functions, task_id=task_id))
             for file in (path, case_path(path)):
@@ -384,9 +397,16 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             validate_answer(value)
             return True
 
+        max_steps = env_int("SMOLAGENTS_MAX_STEPS", 12)
+
         def record_action(step, agent):
             nonlocal action_count
             action_count += 1
+            left = max_steps - action_count
+            if 1 <= left <= 3:
+                step.observations = (step.observations or "") + (
+                    f"\nOnly {left} step(s) left. Unless a requested result is still missing, reply now with a "
+                    "<code> block that calls final_answer; without it the user gets nothing.")
             directory = workspace / "agent_actions"
             directory.mkdir(exist_ok=True)
             if step.code_action:
@@ -413,12 +433,12 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             tools=helpers,
             model=active_model,
             instructions=instructions, add_base_tools=False,
-            max_steps=env_int("SMOLAGENTS_MAX_STEPS", 12),
-            planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 3, minimum=0) or None,
-            additional_authorized_imports=interpreter_imports(agent_imports),
-            executor_kwargs={"timeout_seconds": min(timeout_seconds, 120),
-                             "additional_functions": {
-                                 **registry, **{name: script_callable(s) for name, s in scripts.items()}}},
+            max_steps=max_steps,
+            planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 0, minimum=0) or None,
+            additional_authorized_imports=[*STANDARD_IMPORTS[:2], *agent_imports],  # Shown in the prompt.
+            executor=Interpreter(agent_imports,
+                                 {**registry, **{name: script_callable(s) for name, s in scripts.items()}},
+                                 timeout_seconds=min(timeout_seconds, 120)),
             final_answer_checks=[check_answer], return_full_result=True,
             step_callbacks={ActionStep: record_action},
             logger=AgentLogger(console=Console(stderr=True)),

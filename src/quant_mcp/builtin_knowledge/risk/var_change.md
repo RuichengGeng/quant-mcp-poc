@@ -9,6 +9,8 @@ description: Use when asked why VaR moved between two dates, or to split a VaR c
    - position effect = `VaR(P1, M0) - VaR(P0, M0)`
    - market effect = `VaR(P1, M1) - VaR(P1, M0)`
    - they add up exactly to `VaR(P1, M1) - VaR(P0, M0)`
+   Get `VaR(P1, M0)` by passing the date 1 positions to the what-if VaR tool with date 0 as its date.
+   Do not rebuild the VaR calculation yourself when such a tool exists.
    The split depends on the order, so state it. Changing the market first gives different numbers.
 3. If M0 and M1 cannot be recalculated, report the official change and describe likely drivers as
    unproven. Do not present a guess as a decomposition.

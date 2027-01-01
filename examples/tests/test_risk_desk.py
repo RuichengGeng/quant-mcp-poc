@@ -70,7 +70,7 @@ def test_agent_answers_question_through_the_real_server(name):
 def test_position_change_moves_var_and_stress_uses_deltas():
     before, after = (get_trader_var("BEN", day)["var"] for day in ("2026-12-15", "2026-12-16"))
     assert after < 5 * before < 0
-    rows = calculate_stress_pnl([Position(curve="GOLD", contract_month="202701", delta=-10)], AS_OF, {"GOLD": 0.1})["rows"]
+    rows = calculate_stress_pnl([Position(curve="GOLD", contract_month="202701", delta=-10)], AS_OF, {"GOLD": 0.1})
     assert rows == [{"curve": "GOLD", "contract_month": "202701", "currency": "USD", "pnl": pytest.approx(-2600)}]
 
 

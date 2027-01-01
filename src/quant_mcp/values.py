@@ -55,7 +55,8 @@ def _key(key: Any) -> Any:
 def differences(expected: Any, actual: Any, where: str = "result") -> list[str]:
     """Describe where two plain values differ, allowing tiny rounding differences."""
     if isinstance(expected, dict) and isinstance(actual, dict):
-        found = [f"{where}.{key} is only in one result" for key in sorted(map(str, expected.keys() ^ actual.keys()))]
+        found = [f"{where}.{key} is missing" for key in sorted(map(str, expected.keys() - actual.keys()))]
+        found += [f"{where}.{key} is new" for key in sorted(map(str, actual.keys() - expected.keys()))]
         for key in expected.keys() & actual.keys():
             found += differences(expected[key], actual[key], f"{where}.{key}")
         return found

@@ -35,6 +35,8 @@ def calculate_historical_var(positions: list[Position], as_of: str, confidence: 
                              window: int = 250) -> dict:
     """Calculate 1-day historical VaR for any list of positions (what-if).
 
+    as_of selects the prices and scenarios only. Positions may come from another date,
+    so end-date positions with a start-date as_of show the effect of a position change.
     Each position has curve, contract_month (YYYYMM) and delta in units of the
     underlying. Uses relative shocks on the as_of price and delta P&L only, so
     option gamma and vega are not included. All curves must share one currency.
@@ -65,7 +67,7 @@ def calculate_historical_var(positions: list[Position], as_of: str, confidence: 
             "scenarios": len(ordered), "nearest_scenario": ordered[round(place)][0]}
 
 
-def calculate_stress_pnl(positions: list[Position], as_of: str, shocks: dict[str, float]) -> dict:
+def calculate_stress_pnl(positions: list[Position], as_of: str, shocks: dict[str, float]) -> list[dict]:
     """Calculate the P&L of a price stress scenario from position deltas.
 
     shocks maps each curve to a relative move applied to all its contract months:
@@ -78,12 +80,12 @@ def calculate_stress_pnl(positions: list[Position], as_of: str, shocks: dict[str
     unknown = set(shocks) - set(CURVES)
     if unknown:
         raise ValueError(f"Unknown curves in shocks: {sorted(unknown)}")
-    return {"rows": [{
+    return [{
         "curve": position.curve, "contract_month": position.contract_month,
         "currency": CURVES[position.curve][0].split("/")[0],
         "pnl": position.delta * shocks.get(position.curve, 0.0)
         * get_price_history(position.curve, position.contract_month, as_of, as_of)[0]["price"],
-    } for position in positions]}
+    } for position in positions]
 
 
 def calculate_drawdown(pnl: list[float]) -> dict:

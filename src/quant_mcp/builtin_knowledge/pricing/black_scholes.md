@@ -19,7 +19,13 @@ d1 = [ln(F/K) + sigma^2 T/2] / (sigma sqrt(T)),   d2 = d1 - sigma sqrt(T)
 call = e^(-rT) [F N(d1) - K N(d2)],   put = e^(-rT) [K N(-d2) - F N(-d1)]
 ```
 A spot-form pricer gives Black-76 when S = F and q = r. Do not pass a futures price as spot with q = 0:
-that adds carry twice. T runs to **option** expiry, which is often before futures expiry.
+that adds carry twice.
+
+Hedging with daily-margined futures uses dV/dF, the **discounted** delta `e^(-rT) N(d1)` for a call. That is
+what the spot-form delta gives with S = F and q = r. The undiscounted `N(d1)` is for hedging with a forward.
+Round lots only at the end.
+
+T runs to **option** expiry, which is often before futures expiry.
 
 ## Units
 - volatility and rates are annual decimals: 0.25, not 25

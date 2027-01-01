@@ -102,7 +102,7 @@ def test_plain_converts_dataframes_and_numpy():
 def test_differences_tolerate_rounding_only():
     assert differences({"a": [1.0, None, "x"]}, {"a": [1 + 1e-9, None, "x"]}) == []
     assert differences({"a": 1, "b": 2}, {"a": 1.01}) == [
-        "result.b is only in one result", "result.a is 1.01 instead of 1"]
+        "result.b is missing", "result.a is 1.01 instead of 1"]
     assert differences([1], [1, 2]) and differences(True, 1) and differences("1", 1)
 
 
@@ -150,7 +150,7 @@ def test_draft_is_approved_then_reused(desk, capsys):
         SAVE + ANSWER,
     ], save_script=True)
     assert response["status"] == "success", response
-    assert "does not reproduce" in model.requests[1] and "save_script_draft successfully" in model.requests[2]
+    assert "does not return the expected result" in model.requests[1] and "save_script_draft successfully" in model.requests[2]
     assert [a["name"] for a in response["artifacts"]] == ["scripts/desk_total.py", "scripts/desk_total.case.json"]
 
     # A draft is not offered to other tasks until a person approves it.

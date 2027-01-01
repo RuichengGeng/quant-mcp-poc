@@ -58,6 +58,11 @@ def list_curves() -> list[dict]:
     return [{"curve": name, "unit": values[0], "lot_size": values[5]} for name, values in CURVES.items()]
 
 
+def get_latest_date() -> str:
+    """Get the latest date (YYYY-MM-DD) that has prices, positions, P&L and VaR."""
+    return LAST_DAY.isoformat()
+
+
 def get_price_history(curve: str, contract_month: str, start_date: str, end_date: str) -> list[dict]:
     """Get the daily settlement time series for one futures contract.
 

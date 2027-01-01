@@ -338,6 +338,10 @@ how good a model is. To test your model on the same questions, set its key in `.
 uv run --group examples python examples/run_risk_questions.py --live
 ```
 
+In our last test with DeepSeek's default model, 37 of 38 live answers were correct (each
+question at least 3 times), with a median of 19 seconds. Results vary between runs, so always
+check your own questions with your own model.
+
 ### The questions
 
 | ID | Question | What it shows |
@@ -362,7 +366,7 @@ Every answer is checked against a separate plain Python calculation in
 | Category | Functions | In your company |
 | --- | --- | --- |
 | `risk_metrics` | traders, positions, P&L, VaR, VaR limit | Position and risk system |
-| `market_data` | curves, price history, term structure, volatility, rates, FX, raw vendor feed | Market-data database |
+| `market_data` | latest date, curves, price history, term structure, volatility, rates, FX, raw vendor feed | Market-data database |
 | `analytics/pricing` | option price and Greeks | Pricing library |
 | `analytics/risk` | what-if VaR, stress P&L, drawdown | Risk library |
 | `analytics/risk_factors` | returns and shocks | Risk library |
@@ -385,6 +389,8 @@ Every answer is checked against a separate plain Python calculation in
 
    A function that shares a database connection should be a service method registered
    with `execution="in_process"`; see [In-process function behavior](#in-process-function-behavior).
+   The agent knows only what the docstring says. In our tests it rebuilt VaR by hand, and ran
+   out of steps, until the VaR docstring said that positions may come from another date.
 3. **Assign each function to a category** in the `TOOLS` dictionary.
 4. **Write your rules** in `desk_knowledge/always.md`, and delete the line that says the data is synthetic.
 5. **Replace the questions** in `questions.py` with real ones whose answers you know. Run them
@@ -728,7 +734,7 @@ for your account; update it to a model available at your endpoint.
 | `DEEPSEEK_THINKING` | `disabled` | `enabled` or `disabled`; applied to model IDs beginning with `deepseek-`. |
 | `SMOLAGENTS_MODEL_TIMEOUT_SECONDS` | `120` | Per-request model timeout, capped by the supplied task timeout. |
 | `SMOLAGENTS_MAX_STEPS` | `12` | Agent action budget. |
-| `SMOLAGENTS_PLANNING_INTERVAL` | `3` | Planning cadence; `0` disables extra planning calls. |
+| `SMOLAGENTS_PLANNING_INTERVAL` | `0` | Extra planning call every N steps; `0` is off. In our DeepSeek test, `3` doubled the time without better answers. |
 | `SMOLAGENTS_MAX_TOOL_CALLS` | `100` | Registered function call budget per task, including failed attempts. |
 
 For a model that these settings cannot describe, such as an internal gateway, pass

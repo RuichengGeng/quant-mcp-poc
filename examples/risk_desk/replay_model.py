@@ -100,7 +100,7 @@ print(future, vol, price, delta)''' + finish(
     "stress_test": ['''shocks = {"WTI": -0.20, "HENRY_HUB": 0.30, "COPPER": -0.10, "GOLD": 0.05}
 pnl = {}
 for trader in list_traders():
-    rows = calculate_stress_pnl(get_trader_positions(trader, "2026-12-31"), "2026-12-31", shocks)["rows"]
+    rows = calculate_stress_pnl(get_trader_positions(trader, "2026-12-31"), "2026-12-31", shocks)
     assert {row["currency"] for row in rows} == {"USD"}
     pnl[trader] = sum(row["pnl"] for row in rows)
 print(pnl)

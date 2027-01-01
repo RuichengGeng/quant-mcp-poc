@@ -3,6 +3,8 @@
 - Source data is read-only. Clean and reshape copies, and say what you changed or dropped.
 - Never invent prices, positions, volatilities, rates, correlations or contract terms. If an
   essential input is missing and no tool supplies it, answer with task_type 'needs_input'.
+- If no date is given, use the latest date a tool reports and state it. Do not search for it by trying dates.
+- Write contract months next to their code and check them: June 2027 is 202706, not 202707.
 - Officially reported numbers (P&L, VaR, limits) come from the reporting tools. Recalculate
   only for what-if questions or checks, and label the result as recalculated, not official.
 - State the valuation date, currency, unit, confidence level and horizon next to each number

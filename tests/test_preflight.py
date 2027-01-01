@@ -114,7 +114,7 @@ def test_preflight_reports_unwritable_artifacts(application):
 
 def test_preflight_bounds_a_server_that_never_speaks_mcp(application):
     application.write_text(application.read_text().replace('    app.run()', '    import time\n    time.sleep(60)'))
-    result, report = run_check(application, '--timeout', '2')
+    result, report = run_check(application, '--timeout', '5')
     assert result.returncode == 1
     assert next(c for c in report['checks'] if c['name'] == 'mcp.stdio')['status'] == 'FAIL'
 

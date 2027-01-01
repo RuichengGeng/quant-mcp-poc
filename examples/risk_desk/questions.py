@@ -123,7 +123,7 @@ QUESTIONS = [
     Question("curve_shape", "Contango or backwardation?",
              "Which commodity curves are in contango and which in backwardation on 2026-12-31? Compare January 2027 "
              "with January 2028 so that seasonality does not matter. Report metrics contango, backwardation (sorted "
-             "lists of curve names) and steepest_curve (largest relative difference).", curve_shape),
+             "lists of curve names) and steepest_curve (name of the curve with the largest relative difference).", curve_shape),
     Question("option_premium", "Price and hedge an option",
              "We sell 200 lots of European calls on June 2027 WTI futures, strike 75, with exactly 0.4 years to option "
              "expiry. Use market data from 2026-12-31. What premium do we receive in total, and how many futures lots "

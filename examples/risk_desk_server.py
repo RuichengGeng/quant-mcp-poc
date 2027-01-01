@@ -12,7 +12,7 @@ from quant_mcp.config import load_env_file
 from quant_mcp.framework import MCPFramework
 from risk_desk.analytics import (build_risk_factor, calculate_drawdown, calculate_historical_var,
                                  calculate_stress_pnl)
-from risk_desk.market_data import (get_fx_rate, get_implied_volatility, get_interest_rate, get_price_history,
+from risk_desk.market_data import (get_fx_rate, get_implied_volatility, get_interest_rate, get_latest_date, get_price_history,
                                    get_raw_price_feed, get_term_structure, list_curves)
 from risk_desk.risk_metrics import (get_trader_pnl, get_trader_positions, get_trader_var, get_var_limit,
                                     list_traders)
@@ -24,7 +24,7 @@ TOOLS = {
     "risk_metrics": ("Official trader results: positions, P&L, VaR and limits as reported.",
                      [list_traders, get_trader_positions, get_trader_pnl, get_trader_var, get_var_limit]),
     "market_data": ("Prices: contract time series, term structures (forward curves), volatility, rates and FX.",
-                    [list_curves, get_price_history, get_term_structure, get_implied_volatility,
+                    [get_latest_date, list_curves, get_price_history, get_term_structure, get_implied_volatility,
                      get_interest_rate, get_fx_rate, get_raw_price_feed]),
     "analytics/pricing": ("Option pricing and Greeks from inputs you supply.",
                           [price_option_t, calc_greeks_t]),
