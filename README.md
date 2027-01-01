@@ -26,6 +26,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Deployment boundaries](#deployment-boundaries)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
+- [To do](#to-do)
 
 ## Register once, use two ways
 
@@ -1439,3 +1440,21 @@ it has a distinct requirement, such as a machine-consumed instruction file.
 | MCP connection breaks after enabling console telemetry | Direct the exporter to stderr; stdout must contain only MCP messages. |
 | Progress appears incomplete | Check parent completion events and logging warnings. Killed processes can lose pending logs/spans; an unfinished start event is not a heartbeat. |
 | Example tests cannot import SciPy | Include `--group examples`; see the [test commands](#development). |
+
+## To do
+
+- [ ] **Agent-to-agent connection.** Let other agents connect to the coding agent. Today
+  they can only call it as an MCP tool (`run_coding_task`).
+  *To decide:* which agents connect, and whether they need a protocol such as A2A.
+- [ ] **Telemetry for DevOps.** DevOps must at least be able to observe the process.
+  Today progress logs and OpenTelemetry traces exist, but each application has to
+  [turn traces on](#enable-opentelemetry).
+  *Missing:* a connection to the DevOps backend, plus metrics and alerts for failures,
+  timeouts, duration and running tasks.
+- [ ] **Proper timeouts in coding mode.** Today one overall limit (300 seconds by default)
+  stops the task, and the user gets an error even if some results were ready.
+  *Missing:* return partial results, limit each step sensibly, and allow longer limits
+  for large jobs.
+- [ ] **Faster answers to simple questions.** Today a one-number question takes about 5 to
+  13 seconds with DeepSeek, mostly waiting for 2 to 4 model calls.
+  *Missing:* a short path for simple questions, and a target time to test against.
