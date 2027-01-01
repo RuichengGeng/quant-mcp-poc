@@ -7,7 +7,7 @@ Electricity can hardly be stored, so each hour and location is almost a separate
 quickly and can be negative.
 
 **Volume:** positions are in MW, value needs MWh.
-`MWh = MW * delivery hours`, and `value = MWh * price per MWh`
+`MWh = MW * delivery hours` (days * 24 for baseload), and `value = MWh * price per MWh`
 - Baseload is every hour. Peak is a set of weekday hours that depends on the market: 08:00-20:00 in much of
   Europe, a 16-hour block in US eastern markets. Use the market's own calendar and holidays.
 - Clock-change days have 23 or 25 hours. State the time zone.

@@ -111,6 +111,7 @@ def test_categories_are_checked_when_declared(office):  # noqa: F811
 
 
 def test_agent_finds_an_unlisted_tool_and_follows_knowledge(tmp_path, monkeypatch):
+    monkeypatch.setattr("quant_mcp.catalog.MAX_KNOWLEDGE_CHARS", 10)  # As with a large library.
     monkeypatch.setenv("SMOLAGENTS_PLANNING_INTERVAL", "1")
     write(tmp_path, "k/always.md", "Literal {{ braces }} and {% tags %} must survive planning.")
     write(tmp_path, "k/rules.md", "---\ndescription: Use for totals.\n---\nAlways double the total.")
@@ -147,3 +148,15 @@ def test_knowledge_edits_apply_to_the_next_task_without_restart(tmp_path, worker
     assert asyncio.run(ask())["summary"] == "first"
     write(root, "rules.md", "---\ndescription: Rules.\n---\nsecond")
     assert asyncio.run(ask())["summary"] == "second"
+
+
+def test_small_knowledge_is_given_in_full_and_large_knowledge_by_relevance(tmp_path, monkeypatch):
+    for name, use in (("option_pricing", "option pricing and Greeks"), ("storage", "gas storage")):
+        write(tmp_path, f"k/{name}.md", f"---\ndescription: Use for {use}.\n---\nRules for {name}.")
+    catalog = Catalog([], {}, load_knowledge([tmp_path / "k"]))
+    text = catalog.knowledge_overview("Anything")
+    assert "Rules for option_pricing." in text and "Rules for storage." in text
+    monkeypatch.setattr("quant_mcp.catalog.MAX_KNOWLEDGE_CHARS", 10)
+    text = catalog.knowledge_overview("Option pricing for WTI")
+    assert "Rules for option_pricing." in text and "Rules for storage." not in text
+    assert "storage [general]: Use for gas storage." in text

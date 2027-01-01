@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from quant_mcp.progress import RunContext, current_run, new_task_id
-from quant_mcp.task_process import run_task_process, task_failure
+from quant_mcp.task_process import TaskWorker, run_task_process, task_failure
 
 
 @dataclass
@@ -25,6 +25,30 @@ class CodingTasks:
         self.root = artifacts_root
         self.max_active = max_active
         self._jobs: dict[str, _Job] = {}
+        self._spare: TaskWorker | None = None
+        self._spare_settings: tuple | None = None
+
+    def keep_ready(self, python_paths: tuple[Path, ...], agent_imports: list[str]) -> None:
+        """Keep one loaded worker waiting, so that a task starts at once."""
+        self._spare_settings = (python_paths, agent_imports)
+        self._refill()
+
+    def _refill(self) -> None:
+        if self._spare_settings is not None and self._spare is None:
+            self._spare = TaskWorker(*self._spare_settings)
+
+    def _take_spare(self, *settings) -> TaskWorker | None:
+        spare, self._spare = self._spare, None
+        if spare is not None and not spare.suits(*settings):
+            spare.close()
+            return None
+        return spare
+
+    def close(self) -> None:
+        self._spare_settings = None
+        spare, self._spare = self._spare, None
+        if spare is not None:
+            spare.close()
 
     @property
     def busy(self) -> bool:
@@ -42,7 +66,8 @@ class CodingTasks:
             try:
                 return await run_task_process(
                     prompt, timeout_seconds, artifacts_dir=self.root, functions=functions,
-                    python_paths=python_paths, call=call, catalog=catalog)
+                    python_paths=python_paths, call=call, catalog=catalog,
+                    worker=self._take_spare(python_paths, catalog.get("agent_imports")))
             except asyncio.CancelledError:
                 trace.status = "cancelled"
                 return task_failure("Task cancelled by the caller.", trace)
@@ -52,6 +77,7 @@ class CodingTasks:
 
         def finished(done: asyncio.Task):
             self._jobs.pop(task_id, None)
+            self._refill()  # Now, not earlier, so that loading does not slow this task down.
             if not done.cancelled():
                 done.exception()  # Mark retrieved when no request is waiting.
 

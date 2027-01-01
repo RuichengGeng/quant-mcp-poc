@@ -256,6 +256,6 @@ final_answer({{"task_type": "no_action", "summary": "timeout {self.timeout}"}})
 ''')
     app = MCPFramework("x", artifacts_dir=desk / "artifacts", model_factory="desk_model:Custom")
     result = asyncio.run(app.mcp.call_tool("run_coding_task", {"prompt": "Hi", "timeout_seconds": 20}))[1]
-    assert result["summary"] == "timeout 20"
+    assert result["summary"] in ("timeout 19", "timeout 20")
     with pytest.raises(ValueError, match="module:function"):
         MCPFramework("x", artifacts_dir=desk, model_factory="desk_model")

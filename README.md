@@ -339,8 +339,8 @@ how good a model is. To test your model on the same questions, set its key in `.
 uv run --group examples python examples/run_risk_questions.py --live
 ```
 
-In our last test with DeepSeek's default model, 37 of 38 live answers were correct (each
-question at least 3 times), with a median of 19 seconds. Results vary between runs, so always
+In our last test with DeepSeek's default model, all 33 live answers were correct (each question
+3 times), with a median of 13 seconds. Earlier rounds had 1 or 2 wrong answers, so always
 check your own questions with your own model.
 
 ### The questions
@@ -624,7 +624,7 @@ The framework includes starter knowledge in
 | `commodities` | `forward_curves`, `oil`, `natural_gas`, `power`, `base_metals`, `precious_metals` |
 
 Add your own in `knowledge_dir`. Each file needs a description that says **when to
-use it**, because that is all the agent sees before opening it:
+use it**:
 
 ```markdown
 ---
@@ -636,6 +636,8 @@ description: Use when asked for a trader review or summary of one trader.
 ```
 
 - `name` defaults to the filename and `category` to the folder.
+- Up to 30,000 characters in total, the agent gets every file in full. Above that it gets the list of
+  descriptions plus the (at most two) files that fit the question best, and opens others itself.
 - A file with the same name as a built-in one **replaces** it. Use this for house definitions.
 - Your `always.md` is **added** to the built-in one. Keep it short: every task pays for it.
 - Edits apply to the next task without a restart. Mistakes are reported at startup, or
@@ -754,7 +756,7 @@ for your account; update it to a model available at your endpoint.
 | `SMOLAGENTS_MODEL_TIMEOUT_SECONDS` | `120` | Per-request model timeout, capped by the supplied task timeout. |
 | `SMOLAGENTS_MAX_STEPS` | `12` | Agent action budget. |
 | `SMOLAGENTS_PLANNING_INTERVAL` | `0` | Extra planning call every N steps; `0` is off. In our DeepSeek test, `3` doubled the time without better answers. |
-| `SMOLAGENTS_MAX_TOOL_CALLS` | `100` | Registered function call budget per task, including failed attempts. |
+| `SMOLAGENTS_MAX_TOOL_CALLS` | `1000` | Registered function call budget per task, including failed attempts. |
 
 For a model that these settings cannot describe, such as an internal gateway, pass
 `MCPFramework(..., model_factory="your_module:build")`. The function receives the
@@ -831,6 +833,35 @@ Check **both `status` and `task_type`**:
 These task types are model decisions constrained by final-answer checks. They are
 not a deterministic classifier. A direct tool error does not automatically start
 a coding task; the client decides what to do next.
+
+### When time runs out
+
+`timeout_seconds` limits the whole task. Inside it:
+
+- The last part is **kept back** for writing an answer: 20% of the time, at least 10 and at most 30
+  seconds (less for limits under 25 seconds). The agent is told when time is nearly up and should
+  then report what is finished and what is missing.
+- One step may use at most 60% of the time that is left, so a slow step cannot use up the task.
+  Variables keep their values, and the agent can continue in a smaller way.
+
+If there is still no answer, the task fails, but the work is not lost:
+
+| Field | Meaning |
+| --- | --- |
+| `stopped_by` | `"time"` or `"steps"`: which limit was reached. |
+| `partial_output` | What the last steps printed. Unfinished and unchecked; do not report it as the answer. |
+| `artifacts` | Files that were already saved. |
+
+For a large job, raise both limits: `MCPFramework(max_timeout_seconds=3600)` in the server, and
+`timeout_seconds=3600` in the request. The client does not have to wait; it gets a task ID.
+
+### Speed
+
+`app.run()` keeps **one loaded worker process ready**, so a task starts at once. This costs the memory
+of one idle Python process. The agent is told to answer a simple lookup in one step. In our test with
+DeepSeek, questions such as "What was ALICE's P&L on 30 December?" took 2.3 seconds (median),
+down from 5.8. Questions sent directly after each other took 4.2 seconds, because the next worker was
+still loading. Most of the rest is the model's own response time.
 
 ### Retrieve a report
 
@@ -1236,7 +1267,10 @@ and artifact access. Pricing stays outside `src/`.
 | --- | --- |
 | [framework.py](src/quant_mcp/framework.py) | Public `MCPFramework` API, explicit registration, MCP tools, admission limits and audit events. |
 | [function_process.py](src/quant_mcp/function_process.py) | Import a registered target, validate arguments, execute isolated sync/async functions and transfer serializable results in a child process. |
-| [task_process.py](src/quant_mcp/task_process.py) | Standalone process launcher retained for integrations that explicitly need an isolated agent task. |
+| [task_process.py](src/quant_mcp/task_process.py) | Runs each coding task in its own worker process, including the worker kept ready. |
+| [interpreter.py](src/quant_mcp/interpreter.py) | Runs the agent's Python and stops a slow step on time. |
+| [partial.py](src/quant_mcp/partial.py) | Keeps unfinished work when a limit is reached. |
+| [claims.py](src/quant_mcp/claims.py) | Finds numbers in a summary that the agent made up before seeing a result. |
 | [agent/registered.py](src/quant_mcp/agent/registered.py) | Build smolagents tools from the shared registry, run CodeAgent, validate final answers, save reports and execution traces. |
 | [agent/model.py](src/quant_mcp/agent/model.py) | Model configuration and scoped instrumentation of generation methods, including streaming. |
 | [artifacts.py](src/quant_mcp/artifacts.py) | List tasks/files and read bounded text/base64 chunks with path checks. |
@@ -1325,6 +1359,10 @@ shape and requires at least one successful registered call for `analysis`.
 Conversational answers, missing inputs, unsupported capabilities and failures use
 different task types; see the [result contract](#mcp-tools-and-task-results).
 
+The framework also sends an answer back to the agent when an analysis has no results, when a metric
+is a whole record, or when the summary contains a number that the agent typed in the same step that
+computed it, before it could have seen the result.
+
 These checks do not prove every reported number came from the correct call or
 that the requested work was fully completed. Domain regression tests and client
 inspection remain necessary. Saved action snippets may reference earlier state
@@ -1336,7 +1374,7 @@ and injected tools, so they are not standalone replay scripts.
 | --- | --- | --- |
 | Active direct calls | 2 per server instance | `MCPFramework(max_concurrent_calls=...)` |
 | Active coding tasks | 2 per server instance, separate from direct calls | `MCPFramework(max_concurrent_tasks=...)` |
-| Agent task deadline | 300 seconds by default; the worker is killed at the deadline. Capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
+| Agent task deadline | 300 seconds by default, with some time [kept back for the answer](#when-time-runs-out). Capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
 | Individual function timeout | 60 seconds; must not exceed the server maximum | `app.expose(..., timeout_seconds=...)` |
 | Isolated function response size | 1 MiB for a direct call, 64 MiB inside a coding task | Fixed execution-helper limit; in-process results use MCP serialization, or up to 64 MiB when called from a coding task. |
 | Agent-written artifact size | 1 MiB per file | Fixed artifact-writer limit. |
@@ -1451,10 +1489,6 @@ it has a distinct requirement, such as a machine-consumed instruction file.
   [turn traces on](#enable-opentelemetry).
   *Missing:* a connection to the DevOps backend, plus metrics and alerts for failures,
   timeouts, duration and running tasks.
-- [ ] **Proper timeouts in coding mode.** Today one overall limit (300 seconds by default)
-  stops the task, and the user gets an error even if some results were ready.
-  *Missing:* return partial results, limit each step sensibly, and allow longer limits
-  for large jobs.
-- [ ] **Faster answers to simple questions.** Today a one-number question takes about 5 to
-  13 seconds with DeepSeek, mostly waiting for 2 to 4 model calls.
-  *Missing:* a short path for simple questions, and a target time to test against.
+- [x] **Proper timeouts in coding mode.** Done: see [When time runs out](#when-time-runs-out).
+- [x] **Faster answers to simple questions.** Done: see [Speed](#speed).
+  *To decide:* the target time. We suggest under 5 seconds for a one-number question.

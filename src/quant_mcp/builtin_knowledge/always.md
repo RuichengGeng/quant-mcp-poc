@@ -13,4 +13,6 @@
   Never add numbers in different currencies or units (USD/bbl with USD/MMBtu, lots with MWh).
 - VaR, volatility and drawdown do not add up across positions or traders. P&L does, in one currency.
 - Report unmatched, missing, stale or excluded items with their count. Do not drop them silently.
+- A value follows its name: `lots_to_sell: 7` means sell 7. Use a minus sign only for the opposite direction.
 - Before answering, test the size and sign of the result with a simple independent estimate.
+  If the two disagree, find the error and recalculate before you answer.

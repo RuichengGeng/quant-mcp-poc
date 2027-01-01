@@ -108,6 +108,14 @@ class _TracedMCP(FastMCP):
             os.close(stderr_fd)
 
 
+def _return_type(function: Callable) -> str | None:
+    """Describe the return annotation for the agent, for example "list[dict]"."""
+    annotation = inspect.signature(function).return_annotation
+    if annotation is inspect.Signature.empty:
+        return None
+    return annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
+
+
 class MCPFramework:
     """Explicit direct tools plus a built-in smolagents coding-task tool.
 
@@ -441,6 +449,7 @@ class MCPFramework:
             "name": tool_name, "target": import_target, "category": category,
             "description": inspect.getdoc(function) or f"Call {tool_name}.",
             "input_schema": metadata.arg_model.model_json_schema(),
+            "returns": _return_type(function),
             "timeout_seconds": timeout_seconds,
             "execution": execution,
         })
@@ -465,8 +474,10 @@ class MCPFramework:
             logger.setLevel(logging.INFO)
             logger.propagate = False
         try:
+            self.tasks.keep_ready(self._python_paths(), self.agent_imports)
             self.mcp.run(transport=transport)
         finally:
+            self.tasks.close()
             try:
                 self._close_managed_resources()
             finally:

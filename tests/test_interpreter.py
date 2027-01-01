@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -55,3 +56,14 @@ def test_framework_import_does_not_load_smolagents():
     """Every server and function worker imports the framework, so this keeps them fast."""
     code = "import sys, quant_mcp.framework; assert 'smolagents' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("slow", ["wait()", "while True:\n    done = 1", "for i in range(10**9):\n    try:\n        i\n    except Exception:\n        done"])
+def test_slow_step_is_stopped_on_time_and_keeps_its_variables(slow):
+    interpreter = Interpreter([], {"wait": lambda: time.sleep(5)}, timeout_seconds=1)
+    interpreter.send_tools({})
+    started = time.monotonic()
+    with pytest.raises(Exception, match="Stopped after 1 seconds"):
+        interpreter("first = 42\n" + slow)
+    assert time.monotonic() - started < 2.5
+    assert interpreter("first").output == 42

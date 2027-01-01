@@ -32,6 +32,7 @@ class FunctionHost:
     def __init__(self, python_paths: tuple[Path, ...]):
         self._python_paths = python_paths
         self._lock = threading.Lock()
+        self._closed = False
         self._process: subprocess.Popen | None = None
         self._socket: socket.socket | None = None
 
@@ -48,6 +49,18 @@ class FunctionHost:
                 env=env, start_new_session=True)
         # Python start-up does not count against the function's own timeout.
         self._receive(time.monotonic() + START_TIMEOUT_SECONDS)
+
+    def warm_up(self, log_path: Path) -> None:
+        """Start the process in the background, so that the first call need not wait."""
+        def start():
+            with self._lock:
+                if self._process is None and not self._closed:
+                    try:
+                        self._start(log_path)
+                    except Exception:
+                        self._stop()  # The first call starts it again and reports the problem.
+
+        threading.Thread(target=start, daemon=True, name="function-host-start").start()
 
     def _receive(self, deadline: float) -> dict:
         def read(size: int) -> bytes:
@@ -103,7 +116,9 @@ class FunctionHost:
             self._socket.close()
         self._process = self._socket = None
 
-    close = _stop
+    def close(self) -> None:
+        self._closed = True
+        self._stop()
 
 
 def main() -> None:

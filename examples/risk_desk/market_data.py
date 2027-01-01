@@ -58,6 +58,11 @@ def list_curves() -> list[dict]:
     return [{"curve": name, "unit": values[0], "lot_size": values[5]} for name, values in CURVES.items()]
 
 
+def month_name(contract_month: str) -> str:
+    """Returned beside the code, so that a wrong contract is easy to notice."""
+    return date(int(contract_month[:4]), int(contract_month[4:]), 1).strftime("%B %Y")
+
+
 def get_latest_date() -> str:
     """Get the latest date (YYYY-MM-DD) that has prices, positions, P&L and VaR."""
     return LAST_DAY.isoformat()
@@ -80,13 +85,14 @@ def get_term_structure(curve: str, as_of: str) -> list[dict]:
     """Get the forward curve (term structure) on one date for 24 contract months.
 
     as_of is a YYYY-MM-DD business day. Returns rows with contract_month
-    (YYYYMM) and price in the curve's unit, nearest month first.
+    (YYYYMM), month (its name) and price in the curve's unit, nearest month first.
     """
     levels, day = _levels(curve), date.fromisoformat(as_of)
     if day not in levels:
         raise ValueError(f"No prices for {as_of}; use a weekday between {FIRST_DAY} and {LAST_DAY}")
     months = [f"{year}{month:02d}" for year in (2027, 2028) for month in range(1, 13)]
-    return [{"contract_month": month, "price": round(levels[day] * _slope(curve, month), 6)} for month in months]
+    return [{"contract_month": month, "month": month_name(month), "price": round(levels[day] * _slope(curve, month), 6)}
+            for month in months]
 
 
 def get_implied_volatility(curve: str, contract_month: str, as_of: str) -> dict:
@@ -96,7 +102,8 @@ def get_implied_volatility(curve: str, contract_month: str, as_of: str) -> dict:
     has no smile, so the same volatility applies to every strike.
     """
     get_price_history(curve, contract_month, as_of, as_of)  # Same argument checks.
-    return {"curve": curve, "contract_month": contract_month, "volatility": CURVES[curve][6]}
+    return {"curve": curve, "contract_month": contract_month, "month": month_name(contract_month),
+            "volatility": CURVES[curve][6]}
 
 
 def get_interest_rate(currency: str, as_of: str) -> float:

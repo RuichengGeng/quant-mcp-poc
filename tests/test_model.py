@@ -49,3 +49,31 @@ def test_invalid_thinking_setting(model_options, monkeypatch):
     with pytest.raises(ValueError, match="enabled or disabled"):
         build_model(30)
     assert model_options == {}
+
+
+def test_model_call_cannot_use_up_the_remaining_time(monkeypatch):
+    from types import SimpleNamespace
+    from quant_mcp.agent.model import limit_model_call
+
+    monkeypatch.setenv("SMOLAGENTS_MODEL_TIMEOUT_SECONDS", "40")
+    model = SimpleNamespace(kwargs={})
+    limits = []
+    for left in (300, 30, 0.5):
+        limit_model_call(model, left)
+        limits.append(model.kwargs["timeout"])
+    assert limits == [40, 15, 1]
+
+
+def test_code_in_tool_call_markup_is_unwrapped_only_when_it_is_clearly_code():
+    from quant_mcp.agent.model import unwrap_code
+
+    open_, close = "<｜｜DSML｜｜ ", "</｜｜DSML｜｜ "
+    def wrap(*codes):
+        return f"{open_}calls>\n{open_}invoke name=\"code\">\n" + "".join(
+            f'{open_}parameter name="code" string="true">{code}{close}parameter>\n' for code in codes) + f"{close}invoke>"
+
+    code = 'x = add(a=1, b=2)\nprint("a < b", x)'
+    assert unwrap_code(wrap(code)) == f"<code>\n{code}\n</code>"
+    for unchanged in ("<code>\nx = 1\n</code>", wrap("x = 1", "y = 2"), wrap("not python at all"), wrap("hello"),
+                      wrap(""), "Plain text", None):
+        assert unwrap_code(unchanged) == unchanged

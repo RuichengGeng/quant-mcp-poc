@@ -32,11 +32,13 @@ def encode_reply(value: Any = None, error: Exception | None = None) -> bytes:
 
 
 async def serve_calls(channel: socket.socket,
-                      call: Callable[[str, dict], Awaitable[bytes]]) -> None:
-    """Answer one worker's calls until it closes the channel."""
+                      call: Callable[[str, dict], Awaitable[bytes]], request: bytes) -> None:
+    """Send one worker its task, then answer its calls until it closes the channel."""
     channel.setblocking(False)
     reader, writer = await asyncio.open_connection(sock=channel)
     try:
+        writer.write(frame(request))
+        await writer.drain()
         while True:
             size = int.from_bytes(await reader.readexactly(4), "big")
             request = json.loads(await reader.readexactly(size))
@@ -99,6 +101,9 @@ class Channel:
     def receive(self) -> bytes:
         return self._frames.get()
 
+    def waiting(self) -> bool:
+        return not self._frames.empty()
+
 
 class ServerBridge:
     """Worker side: blocking calls to functions that live in the server process."""
@@ -106,6 +111,11 @@ class ServerBridge:
     def __init__(self, descriptor: int):
         self._channel = Channel(descriptor)
         self._lock = threading.Lock()
+        self.request_waiting = self._channel.waiting
+
+    def receive_request(self) -> dict:
+        """Wait for the task; call once, before any call()."""
+        return json.loads(self._channel.receive())
 
     def call(self, name: str, arguments: dict) -> Any:
         payload = json.dumps({"name": name, "arguments": arguments}).encode()

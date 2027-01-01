@@ -99,6 +99,8 @@ def price_option_t(
     means one quarter of a year). volatility, rate and dividend_yield are annual
     decimal fractions: pass 0.25 for 25% volatility and 0.04 for a 4% rate,
     never 25 or 4. spot and strike are prices in the same currency.
+    For an option on a future, pass the futures price as spot and dividend_yield=rate
+    (this gives Black-76); leaving dividend_yield at 0 overprices a call.
     Returns the option price per share as a float. No contract multiplier is applied.
     """
     if model != "black_scholes":
@@ -174,6 +176,8 @@ def calc_greeks_t(
     means one quarter of a year). volatility, rate and dividend_yield are annual
     decimal fractions: pass 0.25 for 25% volatility and 0.04 for a 4% rate,
     never 25 or 4. spot and strike are prices in the same currency.
+    For an option on a future, pass the futures price as spot and dividend_yield=rate
+    (this gives Black-76); leaving dividend_yield at 0 overprices a call.
     Returns a dict with exactly delta, gamma, vega, theta and rho keys; it
     does not contain premium or price (call price_option_t for that).
     Vega/rho are per 1.00 change; theta is per calendar day.

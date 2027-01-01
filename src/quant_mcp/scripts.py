@@ -89,7 +89,7 @@ def execute(script: Script, arguments: dict, tools: dict[str, Callable], imports
     """Run a script in a clean interpreter that shares no variables with the task."""
     from quant_mcp.interpreter import Interpreter
 
-    interpreter = Interpreter(imports, dict(tools), max(1, int(timeout_seconds)))
+    interpreter = Interpreter(imports, dict(tools), timeout_seconds)
     interpreter.send_tools({})
     interpreter(script.source)
     interpreter.send_variables({"script_arguments": json.loads(json.dumps(plain(arguments)))})

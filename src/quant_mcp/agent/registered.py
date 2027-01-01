@@ -6,6 +6,7 @@ import inspect
 import functools
 from contextvars import copy_context
 import json
+import math
 import sys
 import time
 import uuid
@@ -15,12 +16,14 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
-from quant_mcp.agent.model import build_model, env_int, load_model_factory
+from quant_mcp.agent.model import build_model, env_int, limit_model_call, load_model_factory
 from quant_mcp.artifacts import ArtifactStore
 from quant_mcp.catalog import Catalog
 from quant_mcp.function_host import FunctionHost
 from quant_mcp.knowledge import load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, new_task_id, timestamp
+from quant_mcp.claims import invented_numbers
+from quant_mcp.partial import PARTIAL_FILE, TIMED_OUT, add_partial
 from quant_mcp.scripts import case_path, execute, load_scripts, make_case, parse_script, save
 from quant_mcp.tracing import operation, set_outcome
 from quant_mcp.values import differences, plain
@@ -32,17 +35,24 @@ HELPER_NAMES = frozenset({"final_answer", "write_artifact", "read_written_artifa
 
 INSTRUCTIONS = """Solve the request by composing the registered functions in Python.
 First decide whether the request is complete. If a choice that changes the answer is
-missing (a strike, expiry, volume, size of a shock, which portfolio) and no tool,
-knowledge file or convention gives it, do not choose one yourself, not even as an
-"indicative" assumption: answer 'needs_input' at once and list everything you need.
-Do use documented defaults, and details that tools can look up; state them in assumptions.
-Then work in this order:
+missing (an option's strike or expiry, a volume, the size of a shock, which portfolio,
+what a hedge should achieve) and no tool, knowledge file or convention gives it, your
+first reply is final_answer with 'needs_input', listing everything you need. Do not pick
+a value, show a range of values or call it indicative: an assumption such as "strike was
+not specified" means that you must ask. Do use documented defaults, and details that
+tools can look up; state them in assumptions.
+Answer a simple lookup (one or two numbers that tools return directly) in your first
+reply: one <code> block that calls the tools, builds the summary from their results with
+an f-string and calls final_answer. It needs no describe_tool or extra check.
+For other requests, put calls that do not depend on each other in one step, and work in
+this order:
 1. Check the approved scripts, if any are listed. They are tested and reviewed: call
    one like a function when it fits the request, after reading its "Not for" note. Use
    it inside your own code when it covers part of the request. If a close one does not
    fit, say why in assumptions. Name the script and its arguments in the summary.
-2. Check the knowledge list below. If a file fits the request, print
-   read_knowledge(name) in its own first step and follow it in later steps.
+2. Follow every knowledge file below that fits the request; often more than one does,
+   such as the commodity and the calculation. If a fitting file is only listed, print
+   read_knowledge(name) first.
 3. Choose tools from the tool list. Use search_tools(query, category) when the right
    one is not listed and describe_tool(name) when its arguments or units are unclear.
 4. Call the tools, check the results, then answer.
@@ -61,7 +71,9 @@ reports with read_written_artifact. Only these helpers write/read task output fi
 Every reply needs one <code> block: text without code wastes a step, also at the end.
 End with final_answer containing a dictionary:
 {"task_type": "analysis", "summary": "...", "metrics": {}, "assumptions": []}.
-Start the summary with the direct answer and keep it under about 100 words. Put in
+In the summary, insert results from variables with an f-string; never type a number you
+have not seen printed. Start the summary with the direct answer and keep it under about
+100 words. Put in
 metrics what was asked for, under the names the user gave. Use only these four keys.
 Analysis requires at least one successful registered function call. Compute the
 reported values from the actual results. Artifacts are attached automatically.
@@ -117,7 +129,8 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                         categories: dict[str, str] | None = None,
                         knowledge_dirs: list[str] | None = None,
                         scripts_dir: str | None = None, agent_imports: list[str] | None = None,
-                        save_script: bool = False, model_factory: str | None = None) -> dict:
+                        save_script: bool = False, model_factory: str | None = None,
+                        host: FunctionHost | None = None) -> dict:
     """Run CodeAgent over the registry, normally inside a task worker process.
 
     call_server(name, arguments) reaches functions that must stay in the server.
@@ -131,7 +144,7 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                                           call_server=call_server, categories=categories or {},
                                           knowledge_dirs=knowledge_dirs or [], scripts_dir=scripts_dir,
                                           agent_imports=agent_imports or [], save_script=save_script,
-                                          model_factory=model_factory)
+                                          model_factory=model_factory, host=host)
             set_outcome(result["status"])
             return result
     finally:
@@ -141,7 +154,7 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
 
 def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, model, trace,
                          call_server, categories, knowledge_dirs, scripts_dir, agent_imports, save_script,
-                         model_factory):
+                         model_factory, host):
     # smolagents executes generated code in its own thread. Capture the agent
     # span and run metadata here, then enter a fresh context for each tool call.
     execution_context = copy_context()
@@ -159,18 +172,24 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
     (workspace / "prompt.txt").write_text(prompt, encoding="utf-8")
     (workspace / "registry.json").write_text(json.dumps(functions, indent=2), encoding="utf-8")
     deadline = time.monotonic() + timeout_seconds
+    # Keep time back to write an answer from whatever is ready.
+    work_deadline = deadline - max(min(30, timeout_seconds * 0.2), min(10, timeout_seconds * 0.4))
     calls: list[dict] = []
     outputs: dict[str, dict] = {}
     knowledge_used: list[str] = []
     scripts_used: list[str] = []
     drafts: list[str] = []
+    printed: list[str] = []
+    seen: list[str] = []
+    calls_before_step = 0
     action_count = 0
+    stopped_by = None
     agent = None
     active_model = None
     response = {"status": "failed", "task_type": "failed", "summary": "Agent did not complete",
                 "metrics": {}, "assumptions": [], "artifacts": [], "knowledge_used": knowledge_used,
                 "scripts_used": scripts_used}
-    host = FunctionHost(tuple(Path(p).resolve() for p in sys.path))
+    host = host or FunctionHost(tuple(Path(p).resolve() for p in sys.path))
 
     def remaining() -> float:
         seconds = deadline - time.monotonic()
@@ -178,12 +197,32 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             raise TimeoutError("Task deadline reached")
         return seconds
 
+    def work_left() -> float:
+        seconds = work_deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("No time is left for more calls. Call final_answer with the results you have")
+        return seconds
+
+    def step_limit() -> float:
+        left = work_deadline - time.monotonic()
+        if left <= 0:
+            return deadline - time.monotonic()  # Enough to answer; work_left refuses more calls.
+        return max(left * 0.6, min(left, 10))  # One slow step must not use up the task.
+
     def validate_answer(value):
         answer = Answer.model_validate(plain(value))
+        for name, metric in answer.metrics.items():
+            # A breakdown such as {"ALICE": 1.5} is fine; a tool's whole record is not an answer.
+            if isinstance(metric, dict) and any(isinstance(item, str) for item in metric.values()):
+                raise ValueError(f"Metric {name!r} is a record with the keys {', '.join(metric)}. Report only the "
+                                 "value that was asked for, in metrics and in the summary")
         if not answer.summary.strip():
             raise ValueError("summary must not be blank")
         if answer.task_type == "analysis" and not any(c["status"] == "success" for c in calls):
             raise ValueError("Call a registered function successfully before claiming analysis completion")
+        if answer.task_type == "analysis" and not answer.metrics and not outputs:
+            raise ValueError("The answer has no results. Put the requested values in metrics; if you have not "
+                             "seen them yet, call final_answer in the next step")
         if answer.task_type == "no_action" and calls:
             raise ValueError("Use an analysis, needs_input or unsupported answer after executing functions")
         if answer.task_type != "analysis":
@@ -198,7 +237,7 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         from smolagents import CodeAgent, Tool, tool
         from smolagents.memory import ActionStep
         from smolagents.monitoring import AgentLogger
-        from quant_mcp.interpreter import STANDARD_IMPORTS, Interpreter
+        from quant_mcp.interpreter import STANDARD_IMPORTS, Interpreter, step_time_left
 
         knowledge = load_knowledge(knowledge_dirs)
         scripts, withheld = load_scripts(scripts_dir, functions, HELPER_NAMES)
@@ -226,9 +265,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             @in_agent_context
             def forward(self, *args, **kwargs):
                 with operation("function.call", **{"code.function.name": self.name}):
-                    if len(calls) >= env_int("SMOLAGENTS_MAX_TOOL_CALLS", 100):
+                    if len(calls) >= env_int("SMOLAGENTS_MAX_TOOL_CALLS", 1000):
                         raise ValueError("Registered function call budget exhausted")
-                    budget = min(remaining(), self.spec["timeout_seconds"])
+                    budget = max(min(work_left(), step_time_left(), self.spec["timeout_seconds"]), 0.1)
                     entry = {"call_id": uuid.uuid4().hex, "tool": self.name, "status": "running",
                              "request_id": trace.request_id, "started_at": timestamp()}
                     calls.append(entry)
@@ -394,19 +433,41 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
 
         def check_answer(value, memory, agent):
             remaining()
-            validate_answer(value)
+            answer = validate_answer(value)
+            # What the agent knew when it wrote this step, plus the results it reports.
+            known = "\n".join([instructions, prompt, *seen, json.dumps(answer.metrics)])
+            invented = invented_numbers(interpreter.current_code, answer.summary, known, len(calls) > calls_before_step)
+            if invented:
+                raise ValueError(
+                    f"The summary contains numbers you typed before seeing the results: {', '.join(invented[:8])}. "
+                    'Insert every result from its variable, as in f"{pnl:,.0f} USD", or answer in the next step')
             return True
 
         max_steps = env_int("SMOLAGENTS_MAX_STEPS", 12)
 
+        def save_partial():
+            """Keep unfinished work where the server finds it if this process is stopped."""
+            (workspace / PARTIAL_FILE).write_text(json.dumps({
+                "partial_output": "\n".join(printed[-3:])[-4000:], "artifacts": list(outputs.values())}))
+
         def record_action(step, agent):
-            nonlocal action_count
+            nonlocal action_count, calls_before_step
             action_count += 1
+            calls_before_step = len(calls)
+            seen.extend([step.code_action or "", str(step.observations or "")])
             left = max_steps - action_count
             if 1 <= left <= 3:
                 step.observations = (step.observations or "") + (
                     f"\nOnly {left} step(s) left. Unless a requested result is still missing, reply now with a "
                     "<code> block that calls final_answer; without it the user gets nothing.")
+            seconds_left = work_deadline - time.monotonic()
+            if seconds_left < timeout_seconds * 0.15:
+                step.observations = (step.observations or "") + (
+                    f"\nTime is nearly up ({max(seconds_left, 0):.0f} seconds for more work). Reply now with a <code> "
+                    "block that calls final_answer. Report what is finished and say first what is missing.")
+            if step.observations:
+                printed.append(step.observations)
+            save_partial()
             directory = workspace / "agent_actions"
             directory.mkdir(exist_ok=True)
             if step.code_action:
@@ -420,15 +481,25 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         instructions = "\n\n".join(filter(None, [
             INSTRUCTIONS, SAVE_SCRIPT if save_script else "", knowledge.always,
             "# Approved scripts\n" + catalog.scripts_overview(prompt) if scripts else "",
-            "# Knowledge files\n" + knowledge.index() if knowledge.topics else "",
+            "# Knowledge files\n" + catalog.knowledge_overview(prompt) if knowledge.topics else "",
             "# Registered tools\n" + catalog.overview(),
         ]))
         # Registered tools go straight to the interpreter, not to the agent's tool
         # list, because smolagents would print every one in full in its prompts.
         registry = {spec["name"]: RegisteredTool(spec) for spec in functions}
+        own_model = model is None and not model_factory
         if model is None:
-            model = (load_model_factory(model_factory) if model_factory else build_model)(timeout_seconds)
-        active_model = instrument_model(model, trace)
+            model = (build_model if own_model else load_model_factory(model_factory))(math.ceil(timeout_seconds))
+
+        def before_model_call():
+            seconds = remaining()
+            if own_model:
+                limit_model_call(model, seconds)
+
+        active_model = instrument_model(model, trace, before_call=before_model_call)
+        interpreter = Interpreter(agent_imports,
+                                  {**registry, **{name: script_callable(s) for name, s in scripts.items()}},
+                                  timeout_seconds=step_limit)
         agent = CodeAgent(
             tools=helpers,
             model=active_model,
@@ -436,9 +507,7 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             max_steps=max_steps,
             planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 0, minimum=0) or None,
             additional_authorized_imports=[*STANDARD_IMPORTS[:2], *agent_imports],  # Shown in the prompt.
-            executor=Interpreter(agent_imports,
-                                 {**registry, **{name: script_callable(s) for name, s in scripts.items()}},
-                                 timeout_seconds=min(timeout_seconds, 120)),
+            executor=interpreter,
             final_answer_checks=[check_answer], return_full_result=True,
             step_callbacks={ActionStep: record_action},
             logger=AgentLogger(console=Console(stderr=True)),
@@ -450,7 +519,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         (workspace / "agent_instruction.md").write_text(agent.system_prompt + "\n\n" + prompt)
         result = agent.run(prompt)
         if result.state != "success":
-            raise RuntimeError(f"smolagents stopped: {result.state}")
+            stopped_by = "steps" if "max_steps" in result.state else None
+            raise RuntimeError(f"The agent used all {max_steps} steps without an answer" if stopped_by
+                               else f"smolagents stopped: {result.state}")
         answer = validate_answer(result.output)
         response = {"status": "failed" if answer.task_type == "unsupported" else "success",
                     **answer.model_dump(mode="json"), "artifacts": list(outputs.values()),
@@ -459,6 +530,11 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         response["summary"] = f"Dependency unavailable: {exc}. Install the framework's required dependencies and your function packages."
     except Exception as exc:
         response["summary"] = f"{type(exc).__name__}: {exc}"
+        if time.monotonic() >= deadline - 0.5:
+            stopped_by = "time"
+            response["summary"] = TIMED_OUT
+        if stopped_by:
+            response["stopped_by"] = stopped_by
     finally:
         host.close()
         if active_model is not None:
@@ -470,6 +546,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             }, indent=2, default=str))
             agent.cleanup()
         response["artifacts"] = list(outputs.values())
+        if response["status"] == "failed" and response["task_type"] == "failed":
+            add_partial(response, workspace)
+        (workspace / PARTIAL_FILE).unlink(missing_ok=True)
         (workspace / "function_calls.json").write_text(json.dumps(calls, indent=2))
         (workspace / "result.json").write_text(json.dumps(response, indent=2))
         emit_event(trace, "agent_finished", status=response["status"], task_type=response["task_type"],

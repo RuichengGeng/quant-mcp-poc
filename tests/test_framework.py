@@ -468,3 +468,25 @@ def test_in_process_service_instance_is_shared_with_agent(office, worker_model):
         assert counter.value == 2
 
     asyncio.run(exercise())
+
+
+def test_answers_without_real_results_are_sent_back(office, monkeypatch):
+    from quant_mcp.agent.registered import run_registered_task
+
+    app, library = office
+    app.expose(library.position_value)
+    call = 'result = position_value(position={"quantity": 6, "price": 7})\n'
+
+    def answer(summary, metrics):
+        return 'final_answer({"task_type": "analysis", "summary": ' + summary + ', "metrics": ' + metrics + "})"
+
+    model = scripted_model([
+        call + answer('"placeholder"', "{}"),
+        call + answer('"It is worth 999"', "result"),
+        call + answer('"Done"', '{"value": {"trader": "ALICE", "value": 42}}'),
+        call + answer('f"It is worth {result[\'value\']}"', "result"),
+    ])
+    response = run_registered_task("Value 6 at 7", app._functions, app.artifacts.root, 30, model=model)
+    assert response["status"] == "success" and response["summary"] == "It is worth 42.0", response
+    for request, problem in zip(model.requests[1:], ("no results", "typed before seeing the results: 999", "is a record")):
+        assert problem in request

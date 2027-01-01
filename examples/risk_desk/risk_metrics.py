@@ -66,7 +66,8 @@ def get_trader_pnl(trader: str, start_date: str, end_date: str) -> list[dict]:
 def get_trader_var(trader: str, as_of: str) -> dict:
     """Get a trader's official 1-day 95% historical VaR in USD on a date.
 
-    as_of is a YYYY-MM-DD business day. Negative VaR means a loss.
+    as_of is a YYYY-MM-DD business day. Returns var (negative means a loss), currency,
+    confidence, scenarios and nearest_scenario.
     """
     positions = [Position(curve=curve, contract_month=month, delta=delta) for curve, month, delta in _book(trader, as_of)]
     return {"trader": trader, "as_of": as_of, **calculate_historical_var(positions, as_of)}
@@ -75,7 +76,7 @@ def get_trader_var(trader: str, as_of: str) -> dict:
 def get_var_limit(trader: str) -> dict:
     """Get a trader's approved limit for 1-day 95% VaR.
 
-    Returns limit as a POSITIVE amount in USD. VaR is negative, so a breach means
+    Returns trader, limit and currency. limit is a POSITIVE amount in USD. VaR is negative, so a breach means
     that the size of the VaR, abs(var), is larger than limit.
     """
     _book(trader, CHANGE_DAY)

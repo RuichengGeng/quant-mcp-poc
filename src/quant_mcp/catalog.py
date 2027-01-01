@@ -11,8 +11,9 @@ from quant_mcp.scripts import Script
 GENERAL = "general"
 # A small registry is described in full, a medium one by summary line, and a
 # large one by category only. Anything left out is found with search_tools.
-MAX_FULL_CHARS = 8_000
+MAX_FULL_CHARS = 16_000
 MAX_SUMMARY_CHARS = 16_000
+MAX_KNOWLEDGE_CHARS = 30_000
 
 
 def _type(schema: dict) -> str:
@@ -29,7 +30,7 @@ def signature(spec: dict) -> str:
     fields = sorted(schema["properties"].items(), key=lambda item: item[0] not in required)
     return spec["name"] + "(" + ", ".join(
         f"{name}: {_type(field)}" + ("" if name in required else f" = {field.get('default')!r}")
-        for name, field in fields) + ")"
+        for name, field in fields) + ")" + (f" -> {spec['returns']}" if spec.get("returns") else "")
 
 
 STOPWORDS = frozenset("a an and are at by for from get how in is of on or the to what which with".split())
@@ -75,8 +76,10 @@ class Catalog:
         if name not in self.functions:
             raise ValueError(f"Unknown tool {name!r}; use search_tools to find the right name")
         spec = self.functions[name]
-        return (f"{signature(spec)}\ncategory: {spec['category']}\n{spec['description']}\n"
-                f"Argument JSON schema: {json.dumps(spec['input_schema'])}")
+        schema = spec["input_schema"]
+        # The signature already says everything about simple arguments.
+        detail = f"\nArgument JSON schema: {json.dumps(schema)}" if "$defs" in schema or "enum" in str(schema) else ""
+        return f"{signature(spec)}\ncategory: {spec['category']}\n{spec['description']}{detail}"
 
     def _groups(self) -> dict[str, list[dict]]:
         groups: dict[str, list[dict]] = {}
@@ -100,13 +103,33 @@ class Catalog:
             return "No tools are registered."
         full = listing(lambda spec: self.describe(spec["name"]))
         if len(full) <= MAX_FULL_CHARS:
-            return full
+            return "Complete descriptions; describe_tool adds nothing to them.\n" + full
         brief = listing(lambda spec: f"- {signature(spec)}: {self._summary(spec)}")
         if len(brief) <= MAX_SUMMARY_CHARS:
             return ("Summaries only. Print describe_tool(name) before the first use of a tool.\n" + brief)
         return ("Too many tools to list. Find them with search_tools(query, category), then print "
                 "describe_tool(name) before the first use.\n"
                 + "\n".join(heading(category, specs) for category, specs in groups.items()))
+
+    def matching_knowledge(self, request: str, limit: int = 2) -> list[str]:
+        """Knowledge files that clearly fit the request, best first."""
+        terms = _words(request) - STOPWORDS
+        scored = {name: _score(terms, name, topic.description) for name, topic in self.knowledge.topics.items()}
+        best = sorted(scored, key=lambda name: -scored[name])[:limit]
+        return [name for name in best if scored[name] >= 3]
+
+    def knowledge_overview(self, request: str) -> str:
+        """All files in full while they are small, so that none is skipped; otherwise an index."""
+        topics = self.knowledge.topics
+
+        def full(names):
+            return "\n\n".join(f"<knowledge name=\"{name}\">\n{topics[name].content}\n</knowledge>" for name in names)
+
+        if sum(len(topic.content) for topic in topics.values()) <= MAX_KNOWLEDGE_CHARS:
+            return "Every file is included in full; read_knowledge adds nothing.\n" + full(topics)
+        closest = self.matching_knowledge(request)
+        return (self.knowledge.index() + "\nPrint read_knowledge(name) for any other file that fits the request."
+                + (f"\nThe closest to this request, in full:\n{full(closest)}" if closest else ""))
 
     def _script_line(self, script: Script) -> str:
         return f"- {signature(script.spec)} [{script.category}]: {script.spec['description']}"

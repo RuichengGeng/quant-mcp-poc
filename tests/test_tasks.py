@@ -99,12 +99,15 @@ def test_cancel_task_also_stops_its_running_function(app, worker_model, tmp_path
 
 def test_task_deadline_stops_code_that_never_yields(app, worker_model, tmp_path):
     marker = tmp_path / "survived"
-    worker_model([f"linger(marker={str(marker)!r}, seconds=8)"])
+    # Time is kept back, so the agent can still report what it has.
+    worker_model([f"value = add(a=1, b=2)\nlinger(marker={str(marker)!r}, seconds=8)", ANSWER])
 
     async def exercise():
+        started = time.monotonic()
         result = await call(app, "run_coding_task", prompt="Wait", timeout_seconds=5)
+        assert time.monotonic() - started < 5.5
         assert Path(str(marker) + ".started").exists(), "function must start before the deadline"
-        assert result["status"] == "failed" and "timed out after 5 seconds" in result["summary"]
+        assert result["status"] == "success" and result["metrics"] == {"value": 3}, result
         assert not app.tasks.busy
         await asyncio.sleep(8)
         assert not marker.exists(), "function outlived its task's deadline"
@@ -204,3 +207,60 @@ asyncio.run(app.mcp.call_tool("run_coding_task", {{"prompt": "Wait"}}))
     status = Path(f"/proc/{worker}/status")
     if sys.platform == "linux" and status.exists():
         assert "State:\tZ" in status.read_text()
+
+
+def test_stuck_model_returns_unfinished_work_marked_as_unchecked(app, tmp_path):
+    (tmp_path / "stuck_model.py").write_text('''import time
+from smolagents.models import ChatMessage, Model
+
+class Stuck(Model):
+    calls = 0
+    def __init__(self, timeout):
+        super().__init__(model_id="stuck")
+    def generate(self, messages, **kwargs):
+        self.calls += 1
+        if self.calls > 1:
+            time.sleep(60)
+        return ChatMessage(role="assistant", content="""<code>
+print("first book is", add(a=40, b=2))
+write_artifact(filename="first.txt", content="42")
+</code>""")
+''')
+    app.model_factory = "stuck_model:Stuck"
+    started = time.monotonic()
+    result = asyncio.run(call(app, "run_coding_task", prompt="Value the books", timeout_seconds=6))
+    assert time.monotonic() - started < 7
+    assert (result["status"], result["stopped_by"], result["metrics"]) == ("failed", "time", {})
+    assert "first book is 42" in result["partial_output"] and "unchecked" in result["summary"]
+    assert [file["name"] for file in result["artifacts"]] == ["first.txt"]
+    # The same result is stored for a client that collects it later.
+    stored = asyncio.run(call(app, "get_task_result", task_id=result["task_id"]))
+    assert stored["partial_output"] == result["partial_output"]
+
+
+def test_ready_worker_is_used_once_then_replaced(app, worker_model, monkeypatch):
+    worker_model(["value = add(a=1, b=2)\n" + ANSWER])
+    tasks = app.tasks
+    tasks.keep_ready(app._python_paths(), app.agent_imports)
+    first = tasks._spare.process
+
+    async def exercise():
+        result = await call(app, "run_coding_task", prompt="Add")
+        assert result["status"] == "success", result
+        return [json.loads(line) for line in (Path(result["task_dir"]) / "events.jsonl").read_text().splitlines()]
+
+    try:
+        events = asyncio.run(exercise())
+        assert next(e for e in events if e["event"] == "task_worker_started")["worker_pid"] == first.pid
+        assert first.poll() is not None, "a worker must never serve two tasks"
+        second = tasks._spare.process
+        assert second.pid != first.pid and second.poll() is None
+        # Changed settings, such as a new API key, must reach the next task.
+        monkeypatch.setenv("SMOLAGENTS_MAX_STEPS", "3")
+        events = asyncio.run(exercise())
+        assert next(e for e in events if e["event"] == "task_worker_started")["worker_pid"] != second.pid
+        assert second.poll() is not None
+        last = tasks._spare.process
+    finally:
+        tasks.close()
+    assert last.poll() is not None and tasks._spare is None
