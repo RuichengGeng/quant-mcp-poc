@@ -1,1 +1,1 @@
-"""A made-up commodity desk. All prices, trades and P&L here are synthetic."""
+"""A made-up commodity trading company. All prices, trades and P&L here are synthetic."""

@@ -240,3 +240,22 @@ def test_server_rejects_missing_setup(tmp_path):
         MCPFramework("x", artifacts_dir=tmp_path, scripts_dir=tmp_path / "typo")
     with pytest.raises(ValueError, match="not installed: no_such_package"):
         MCPFramework("x", artifacts_dir=tmp_path, agent_imports=("no_such_package",))
+
+
+def test_custom_model_factory_is_used_and_checked_at_startup(desk, monkeypatch):
+    (desk / "desk_model.py").write_text('''from smolagents.models import ChatMessage, Model
+
+class Custom(Model):
+    def __init__(self, timeout):
+        super().__init__(model_id="custom")
+        self.timeout = timeout
+    def generate(self, messages, **kwargs):
+        return ChatMessage(role="assistant", content=f"""<code>
+final_answer({{"task_type": "no_action", "summary": "timeout {self.timeout}"}})
+</code>""")
+''')
+    app = MCPFramework("x", artifacts_dir=desk / "artifacts", model_factory="desk_model:Custom")
+    result = asyncio.run(app.mcp.call_tool("run_coding_task", {"prompt": "Hi", "timeout_seconds": 20}))[1]
+    assert result["summary"] == "timeout 20"
+    with pytest.raises(ValueError, match="module:function"):
+        MCPFramework("x", artifacts_dir=desk, model_factory="desk_model")

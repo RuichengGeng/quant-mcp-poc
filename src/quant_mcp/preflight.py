@@ -63,7 +63,7 @@ def spawn_stage(arguments, folder, label, timeout, *, env=None, cwd=None):
     return None
 
 
-def agent_checks():
+def agent_checks(model_factory=None):
     rows = []
     environment = os.environ.copy()
     try:
@@ -79,6 +79,9 @@ def agent_checks():
         # probe must not silently change the application's effective settings.
         os.environ.clear()
         os.environ.update(environment)
+    if model_factory:
+        rows.append(check("agent.model", "PASS", f"The agent's model comes from {model_factory}; it was not called."))
+        return rows
     key = os.getenv("SMOLAGENTS_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
     if not key or not key.strip():
         rows.append(check("agent.credentials", "WARN", "No model API key configured.",
@@ -156,7 +159,7 @@ def inspect_application(server, attribute, folder, timeout):
         error = spawn_stage(["_imports", str(request), str(output)], folder, "imports", timeout,
                             env=env, cwd=folder)
         rows.extend([error] if error else json.loads(output.read_text()))
-        rows.extend(agent_checks())
+        rows.extend(agent_checks(app.model_factory))
         rows.append(check("telemetry", "PASS", "Application telemetry setup completed; backend delivery was not tested."
                           if app.mcp.telemetry_setup else "No telemetry setup hook requested; progress logs work without an SDK."))
     except Exception as exc:

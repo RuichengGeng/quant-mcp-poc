@@ -1,11 +1,16 @@
+import subprocess
+import sys
 from math import exp, log, sqrt
+from pathlib import Path
 
 import pytest
 
 from pricing import price_option_t
-from risk_desk.analytics import Position, build_risk_factor, calculate_drawdown, calculate_historical_var
+from risk_desk.analytics import (Position, build_risk_factor, calculate_drawdown, calculate_historical_var,
+                                 calculate_stress_pnl)
 from risk_desk.market_data import get_price_history, get_term_structure
-from risk_desk.risk_metrics import get_trader_pnl, get_trader_var
+from risk_desk.questions import QUESTIONS, check
+from risk_desk.risk_metrics import get_trader_pnl, get_trader_positions, get_trader_var
 
 AS_OF = "2026-12-31"
 
@@ -29,7 +34,9 @@ def test_historical_var_matches_an_independent_calculation():
 
 
 def test_offsetting_positions_diversify_and_mixed_currencies_are_rejected():
-    assert -5_000 * 70 * 0.04 * 10 < get_trader_var("ALICE", AS_OF)["var"] < 0
+    legs = [Position(**row) for row in get_trader_positions("ALICE", AS_OF)]
+    alone = [calculate_historical_var([leg], AS_OF)["var"] for leg in legs]
+    assert sum(alone) < get_trader_var("ALICE", AS_OF)["var"] < 0
     with pytest.raises(ValueError, match="currencies"):
         calculate_historical_var([Position(curve="WTI", contract_month="202703", delta=1),
                                   Position(curve="POWER_DE_BASE", contract_month="202703", delta=1)], AS_OF)
@@ -39,6 +46,32 @@ def test_drawdown_counts_losses_from_the_start_and_finds_dates():
     assert calculate_drawdown([10, -4, -8, 20, -5]) == {"max_drawdown": -12, "peak_index": 0, "trough_index": 2}
     assert calculate_drawdown([-3, -2, 4]) == {"max_drawdown": -5, "peak_index": -1, "trough_index": 1}
     assert calculate_drawdown([1, 2])["max_drawdown"] == 0
+
+
+def test_question_expectations_are_checked_strictly():
+    questions = {question.id: question for question in QUESTIONS}
+    question = questions["hedge_to_limit"]
+    right = {"task_type": "analysis", "metrics": question.expected()}
+    assert check(question, right) == []
+    wrong = {**right, "metrics": {**right["metrics"], "lots_to_sell": right["metrics"]["lots_to_sell"] + 1}}
+    assert "lots_to_sell" in check(question, wrong)[0]
+    assert "expected needs_input" in check(questions["missing_input"], right)[0]
+
+
+@pytest.mark.parametrize("name", [question.id for question in QUESTIONS])
+def test_agent_answers_question_through_the_real_server(name):
+    """Runs the documented command; only the model's replies are prepared."""
+    server = Path(__file__).resolve().parents[1] / "run_risk_questions.py"
+    result = subprocess.run([sys.executable, str(server), name], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 of 1 answers are correct (prepared code" in result.stdout
+
+
+def test_position_change_moves_var_and_stress_uses_deltas():
+    before, after = (get_trader_var("BEN", day)["var"] for day in ("2026-12-15", "2026-12-16"))
+    assert after < 5 * before < 0
+    rows = calculate_stress_pnl([Position(curve="GOLD", contract_month="202701", delta=-10)], AS_OF, {"GOLD": 0.1})["rows"]
+    assert rows == [{"curve": "GOLD", "contract_month": "202701", "currency": "USD", "pnl": pytest.approx(-2600)}]
 
 
 def test_pnl_includes_the_first_day_of_the_period():

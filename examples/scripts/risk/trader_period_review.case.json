@@ -7,13 +7,13 @@
   "expected": {
     "trader": "ALICE",
     "days": 66,
-    "total_pnl": -57296.189999999995,
+    "total_pnl": 15069.009999999991,
     "worst_day": {
-      "date": "2026-11-13",
-      "pnl": -13577.31
+      "date": "2026-12-10",
+      "pnl": -26117.76
     },
-    "max_drawdown": -100572.8,
-    "closing_var": -11262.630193963727,
+    "max_drawdown": -122971.82,
+    "closing_var": -23554.19448720481,
     "days_worse_than_closing_var": 3,
     "currency": "USD"
   },

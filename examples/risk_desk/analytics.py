@@ -1,4 +1,4 @@
-"""Small, dependency-free risk analytics used by the synthetic desk."""
+"""Simplified quant analytics: stand-ins for your own pricing and risk library."""
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -63,6 +63,27 @@ def calculate_historical_var(positions: list[Position], as_of: str, confidence: 
     var = ordered[low][1] + (ordered[high][1] - ordered[low][1]) * (place - low)
     return {"var": var, "currency": currencies.pop(), "confidence": confidence,
             "scenarios": len(ordered), "nearest_scenario": ordered[round(place)][0]}
+
+
+def calculate_stress_pnl(positions: list[Position], as_of: str, shocks: dict[str, float]) -> dict:
+    """Calculate the P&L of a price stress scenario from position deltas.
+
+    shocks maps each curve to a relative move applied to all its contract months:
+    {"WTI": -0.2} means WTI falls 20%. Curves without a shock do not move. Option
+    gamma is not included. Returns rows with curve, contract_month, currency and
+    pnl. P&L is in each curve's currency, so convert before adding.
+    """
+    from risk_desk.market_data import CURVES
+
+    unknown = set(shocks) - set(CURVES)
+    if unknown:
+        raise ValueError(f"Unknown curves in shocks: {sorted(unknown)}")
+    return {"rows": [{
+        "curve": position.curve, "contract_month": position.contract_month,
+        "currency": CURVES[position.curve][0].split("/")[0],
+        "pnl": position.delta * shocks.get(position.curve, 0.0)
+        * get_price_history(position.curve, position.contract_month, as_of, as_of)[0]["price"],
+    } for position in positions]}
 
 
 def calculate_drawdown(pnl: list[float]) -> dict:

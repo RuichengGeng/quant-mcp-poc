@@ -22,6 +22,7 @@ from opentelemetry.trace import SpanKind
 from quant_mcp.artifacts import ArtifactStore
 from quant_mcp.catalog import GENERAL
 from quant_mcp.function_process import call_function
+from quant_mcp.agent.model import load_model_factory
 from quant_mcp.agent.registered import HELPER_NAMES
 from quant_mcp.bridge import encode_reply
 from quant_mcp.knowledge import BUILTIN_DIR, load_knowledge
@@ -122,11 +123,14 @@ class MCPFramework:
                  knowledge_dir: str | Path | None = None, builtin_knowledge: bool = True,
                  scripts_dir: str | Path | None = None,
                  agent_imports: tuple[str, ...] = ("numpy", "pandas"),
+                 model_factory: str | None = None,
                  **mcp_options):
         """categories maps the allowed tool categories to descriptions; omit it to
         allow any. knowledge_dir adds your Markdown files to the built-in ones and
         replaces those with the same name. scripts_dir holds approved scripts.
-        agent_imports are the packages that generated code may import.
+        agent_imports are the packages that generated code may import. model_factory
+        is a 'module:function' that builds the agent's smolagents Model, instead of
+        the SMOLAGENTS_*/DEEPSEEK_* settings.
         """
         if max_concurrent_calls < 1 or max_concurrent_tasks < 1 or max_timeout_seconds < 1:
             raise ValueError("Concurrency and timeout limits must be positive")
@@ -140,6 +144,9 @@ class MCPFramework:
         for package in self.agent_imports:
             if importlib.util.find_spec(package) is None:
                 raise ValueError(f"agent_imports package is not installed: {package}")
+        if model_factory is not None:
+            load_model_factory(model_factory)
+        self.model_factory = model_factory
         load_knowledge(self.knowledge_dirs)  # Report mistakes at startup, not in a task.
         configure_telemetry(telemetry_setup)
         setup_progress_logging()
@@ -184,7 +191,8 @@ class MCPFramework:
                 python_paths=self._python_paths(), call=self._call_server_function,
                 catalog={"categories": self.categories or {}, "knowledge_dirs": self.knowledge_dirs,
                          "scripts_dir": str(self.scripts_dir) if self.scripts_dir else None,
-                         "agent_imports": self.agent_imports, "save_script": save_script})
+                         "agent_imports": self.agent_imports, "save_script": save_script,
+                         "model_factory": self.model_factory})
             try:
                 return await self.tasks.wait(task_id, wait_seconds) or self.tasks.status(task_id)
             except asyncio.CancelledError:

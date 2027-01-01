@@ -15,7 +15,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
-from quant_mcp.agent.model import env_int, build_model
+from quant_mcp.agent.model import build_model, env_int, load_model_factory
 from quant_mcp.artifacts import ArtifactStore
 from quant_mcp.catalog import Catalog
 from quant_mcp.function_host import FunctionHost
@@ -107,7 +107,7 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                         categories: dict[str, str] | None = None,
                         knowledge_dirs: list[str] | None = None,
                         scripts_dir: str | None = None, agent_imports: list[str] | None = None,
-                        save_script: bool = False) -> dict:
+                        save_script: bool = False, model_factory: str | None = None) -> dict:
     """Run CodeAgent over the registry, normally inside a task worker process.
 
     call_server(name, arguments) reaches functions that must stay in the server.
@@ -120,7 +120,8 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                                           model=model, trace=trace,
                                           call_server=call_server, categories=categories or {},
                                           knowledge_dirs=knowledge_dirs or [], scripts_dir=scripts_dir,
-                                          agent_imports=agent_imports or [], save_script=save_script)
+                                          agent_imports=agent_imports or [], save_script=save_script,
+                                          model_factory=model_factory)
             set_outcome(result["status"])
             return result
     finally:
@@ -129,7 +130,8 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
 
 
 def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, model, trace,
-                         call_server, categories, knowledge_dirs, scripts_dir, agent_imports, save_script):
+                         call_server, categories, knowledge_dirs, scripts_dir, agent_imports, save_script,
+                         model_factory):
     # smolagents executes generated code in its own thread. Capture the agent
     # span and run metadata here, then enter a fresh context for each tool call.
     execution_context = copy_context()
@@ -404,7 +406,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         # Registered tools go straight to the interpreter, not to the agent's tool
         # list, because smolagents would print every one in full in its prompts.
         registry = {spec["name"]: RegisteredTool(spec) for spec in functions}
-        active_model = instrument_model(model if model is not None else build_model(timeout_seconds), trace)
+        if model is None:
+            model = (load_model_factory(model_factory) if model_factory else build_model)(timeout_seconds)
+        active_model = instrument_model(model, trace)
         agent = CodeAgent(
             tools=helpers,
             model=active_model,

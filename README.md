@@ -14,6 +14,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Quick start](#quick-start-run-the-included-example)
 - [Pre-flight check](#pre-flight-check)
 - [Request workflow](#what-happens-when-a-user-asks-a-question)
+- [Risk desk walkthrough](#risk-desk-walkthrough): **start here to build your own**
 - [Integrate your own library](#integrate-your-own-library)
 - [Tool categories and knowledge](#tool-categories-and-knowledge)
 - [pandas and saved scripts](#pandas-and-saved-scripts)
@@ -311,6 +312,89 @@ your office modules into its code interpreter. Each coding task runs in its own 
 process, so it does not slow down or block direct tool calls. A task runs all its
 isolated functions in one reused child process; in-process functions stay in the server, and the
 worker calls them there so they keep sharing the server's resources.
+
+## Risk desk walkthrough
+
+A complete example for a commodity trading company. All functions are mocks with
+made-up data, so nothing needs to be connected. Ask the coding agent the prepared
+questions; no API key is needed:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py
+```
+
+See how the agent solved one of them, including the Python it wrote:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py var_change --code
+```
+
+By default the model's replies are **prepared** and everything else is real: worker
+process, tools, knowledge, scripts and files. This shows how the framework works, not
+how good a model is. To test your model on the same questions, set its key in `.env`
+(see [Configure the model](#configure-the-model)) and run:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py --live
+```
+
+### The questions
+
+| ID | Question | What it shows |
+| --- | --- | --- |
+| `daily_summary` | Morning P&L, VaR against limits and breaches for all traders | Loop over many calls, save a CSV |
+| `trader_review` | Review one trader for a quarter | Reuse an approved script |
+| `var_change` | Why did VaR move? | Follow a knowledge file, draft a new script |
+| `hedge_to_limit` | How many lots bring VaR inside the limit? | Repeated what-if calculation |
+| `curve_shape` | Which curves are in contango or backwardation? | Compare term structures |
+| `option_premium` | Premium and delta hedge for an option on a future | Choose the right model inputs and lot size |
+| `stress_test` | P&L if prices move by given amounts | Apply a scenario to all books |
+| `spark_spread` | Margin of a gas power plant | Combine power, gas and FX with units |
+| `clean_feed` | Clean a vendor price feed and get volatility | Data cleaning with pandas |
+| `missing_input` | Price an option without a strike | Ask for input instead of guessing |
+| `explain_var` | What does 95% VaR mean? | Answer from knowledge, without tools |
+
+Every answer is checked against a separate plain Python calculation in
+[`questions.py`](examples/risk_desk/questions.py).
+
+### The mock functions
+
+| Category | Functions | In your company |
+| --- | --- | --- |
+| `risk_metrics` | traders, positions, P&L, VaR, VaR limit | Position and risk system |
+| `market_data` | curves, price history, term structure, volatility, rates, FX, raw vendor feed | Market-data database |
+| `analytics/pricing` | option price and Greeks | Pricing library |
+| `analytics/risk` | what-if VaR, stress P&L, drawdown | Risk library |
+| `analytics/risk_factors` | returns and shocks | Risk library |
+
+### Make it yours
+
+1. **Copy** `examples/risk_desk_server.py`, `desk_knowledge/` and `scripts/` into your project.
+2. **Replace one mock at a time.** Keep the type hints and write the docstring for someone
+   who has never seen the function: units, sign, currency and date format. For example:
+
+   ```python
+   def get_trader_pnl(trader: str, start_date: str, end_date: str) -> list[dict]:
+       """Get a trader's official daily P&L in USD between two inclusive dates.
+
+       Dates are YYYY-MM-DD. Returns rows with date and pnl, oldest first.
+       """
+       frame = your_database.read_pnl(trader, start_date, end_date)
+       return frame[["date", "pnl"]].to_dict("records")
+   ```
+
+   A function that shares a database connection should be a service method registered
+   with `execution="in_process"`; see [In-process function behavior](#in-process-function-behavior).
+3. **Assign each function to a category** in the `TOOLS` dictionary.
+4. **Write your rules** in `desk_knowledge/always.md`, and delete the line that says the data is synthetic.
+5. **Replace the questions** in `questions.py` with real ones whose answers you know. Run them
+   with `--live` after every change to functions, knowledge or model.
+6. **Check and connect.** Run the [pre-flight check](#pre-flight-check), then add the server
+   to your MCP client.
+
+To try the example from an MCP client without an API key, start
+`examples/risk_desk_server.py` with the environment variable `RISK_DESK_REPLAY=1` and ask
+a question exactly as written in `questions.py`.
 
 ## Integrate your own library
 
@@ -646,6 +730,11 @@ for your account; update it to a model available at your endpoint.
 | `SMOLAGENTS_MAX_STEPS` | `12` | Agent action budget. |
 | `SMOLAGENTS_PLANNING_INTERVAL` | `3` | Planning cadence; `0` disables extra planning calls. |
 | `SMOLAGENTS_MAX_TOOL_CALLS` | `100` | Registered function call budget per task, including failed attempts. |
+
+For a model that these settings cannot describe, such as an internal gateway, pass
+`MCPFramework(..., model_factory="your_module:build")`. The function receives the
+timeout in seconds and returns any smolagents `Model`. It replaces the settings above,
+except the step, planning and tool-call limits.
 
 The framework does not search for `.env`. Call `load_env_file(path)` explicitly or
 set variables in the MCP host. The loader supports simple `KEY=VALUE` lines,
@@ -1270,7 +1359,8 @@ src/quant_mcp/          Framework API, workers, agent, telemetry and artifact st
 examples/
   framework_server.py  Application entry point: expose selected pricing functions
   risk_desk_server.py  Categorised tools and desk knowledge
-  risk_desk/           Synthetic market data, trader metrics and risk analytics
+  run_risk_questions.py  Ask the prepared risk questions and check the answers
+  risk_desk/           Mock functions, questions and prepared agent code
   desk_knowledge/      Example house rules
   scripts/             Example approved script with its stored test
   telemetry_config.py  Optional application-owned OpenTelemetry SDK setup
