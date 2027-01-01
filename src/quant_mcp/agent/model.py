@@ -11,6 +11,19 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
+def load_model_factory(target: str):
+    """Resolve 'module:function', which receives the timeout and returns a smolagents Model."""
+    import importlib
+
+    module, separator, name = target.partition(":")
+    if not separator or not module or not name or module == "__main__":
+        raise ValueError("model_factory must be an importable 'module:function'")
+    factory = getattr(importlib.import_module(module), name)
+    if not callable(factory):
+        raise ValueError(f"model_factory is not callable: {target}")
+    return factory
+
+
 def build_model(timeout_seconds: int):
     from smolagents import OpenAIModel
 

@@ -90,7 +90,7 @@ def test_schemas_execution_logs_and_explicit_registration(office, caplog):
 
     async def exercise():
         tools = {t.name: t for t in await app.mcp.list_tools()}
-        assert set(tools) == {"run_coding_task", "list_tasks", "get_task_result",
+        assert set(tools) == {"run_coding_task", "cancel_task", "list_tasks", "get_task_result",
                               "list_artifacts", "read_artifact", "position_value", "echo"}
         assert tools["position_value"].inputSchema["properties"]["multiplier"]["default"] == 1.0
         assert tools["position_value"].annotations.readOnlyHint
@@ -143,23 +143,21 @@ def test_failures_hide_library_tracebacks_and_timeout(office, otel_spans):
 
 def test_coding_task_configuration_busy_limit_and_cancellation(office, monkeypatch, otel_spans):
     app, _ = office
-    app.max_concurrent_calls = 1
+    app.tasks.max_active = 1
     called = []
-    import threading
-    entered, release = threading.Event(), threading.Event()
 
-    def fake_task(prompt, functions, artifacts_dir, timeout_seconds, **kwargs):
-        called.append((functions, kwargs))
+    async def fake_task(prompt, timeout_seconds, **kwargs):
+        called.append(prompt)
         if prompt == "analyse":
-            entered.set()
-            assert release.wait(timeout=5)
+            await asyncio.sleep(60)
         return {"status": "success", "task_id": "task_example"}
 
-    monkeypatch.setattr("quant_mcp.framework.run_registered_task", fake_task)
+    monkeypatch.setattr("quant_mcp.tasks.run_task_process", fake_task)
 
     async def exercise():
         running = asyncio.create_task(app.mcp.call_tool("run_coding_task", {"prompt": "analyse"}))
-        assert await asyncio.to_thread(entered.wait, 5)
+        while not called:
+            await asyncio.sleep(0.01)
         from quant_mcp.progress import flush_progress_logs
         await asyncio.to_thread(flush_progress_logs)
         # The arrival is visible while execution is still blocked.
@@ -169,16 +167,14 @@ def test_coding_task_configuration_busy_limit_and_cancellation(office, monkeypat
         with pytest.raises(Exception, match="busy"):
             await app.mcp.call_tool("run_coding_task", {"prompt": "second"})
         running.cancel()
-        release.set()
         with pytest.raises(asyncio.CancelledError):
             await running
-        assert app._active == 0
+        while app.tasks.busy:
+            await asyncio.sleep(0.01)
         await app.mcp.call_tool("run_coding_task", {"prompt": "retry"})
         with pytest.raises(Exception, match="1..300"):
             await app.mcp.call_tool("run_coding_task", {"prompt": "task", "timeout_seconds": 301})
-        assert all(functions == [] and kwargs["function_callables"] == {}
-                   and kwargs["event_loop"] is asyncio.get_running_loop()
-                   and kwargs["trace"] is not None for functions, kwargs in called)
+        assert called == ["analyse", "retry"]
 
     asyncio.run(exercise())
     events = [json.loads(line) for line in (app.artifacts.root / "events.jsonl").read_text().splitlines()]
@@ -373,15 +369,14 @@ def test_agent_tool_names_are_validated(office):
     assert app._functions == []
 
 
-def test_registry_task_roundtrip_through_agent_and_artifact_mcp(office, tmp_path, monkeypatch):
+def test_registry_task_roundtrip_through_agent_and_artifact_mcp(office, worker_model):
     app, library = office
     app.expose(library.position_value)
-    monkeypatch.setenv("SMOLAGENTS_PLANNING_INTERVAL", "0")
-    monkeypatch.setattr("quant_mcp.agent.registered.build_model", lambda timeout: scripted_model([
+    worker_model([
         'result = position_value(position={"quantity": 6, "price": 7})\n'
         'write_artifact(filename="value.txt", content=str(result["value"]))\n'
         'final_answer({"task_type":"analysis", "summary":"Calculated", "metrics":result})',
-    ]))
+    ])
 
     async def exercise():
         response = (await app.mcp.call_tool("run_coding_task", {"prompt": "Calculate value", "timeout_seconds": 20}))[1]
@@ -398,7 +393,7 @@ def test_registry_task_roundtrip_through_agent_and_artifact_mcp(office, tmp_path
         trace = (await app.mcp.call_tool("read_artifact", {
             "task_id": task_id, "filename": "events.jsonl"}))[1]
         events = [json.loads(line) for line in trace["content"].splitlines()]
-        assert events[0]["event"] == "agent_started"
+        assert events[0]["event"] == "task_created"
         assert events[-1]["event"] == "request_finished"
         assert events[-1]["status"] == "success"
         assert {e["request_id"] for e in events} == {response["request_id"]}
@@ -412,16 +407,15 @@ def test_registry_task_roundtrip_through_agent_and_artifact_mcp(office, tmp_path
     asyncio.run(exercise())
 
 
-def test_registry_task_timeout_kills_function_and_descendants(office, tmp_path, monkeypatch):
+def test_registry_task_timeout_kills_function_and_descendants(office, tmp_path, worker_model):
     app, library = office
     app.expose(library.delayed_file, timeout_seconds=1)
     marker = tmp_path / "child-survived"
     code = f"delayed_file(filename={str(marker)!r})"
-    monkeypatch.setenv("SMOLAGENTS_PLANNING_INTERVAL", "0")
-    monkeypatch.setattr("quant_mcp.agent.registered.build_model", lambda timeout: scripted_model([
+    worker_model([
         code,
         'final_answer({"task_type":"unsupported", "summary":"The registered function timed out"})',
-    ]))
+    ])
 
     async def exercise():
         response = (await app.mcp.call_tool("run_coding_task", {
@@ -431,7 +425,7 @@ def test_registry_task_timeout_kills_function_and_descendants(office, tmp_path, 
         assert Path(str(marker) + ".ready").exists(), "Function must start before timeout"
         await asyncio.sleep(4)
         assert not marker.exists(), "Function descendants must be killed on timeout"
-        assert app._active == 0
+        assert not app.tasks.busy
         saved = app.artifacts.result(response["task_id"])
         assert saved["summary"] == response["summary"]
         events = [json.loads(line) for line in (Path(response["task_dir"]) / "events.jsonl").read_text().splitlines()]
@@ -443,7 +437,7 @@ def test_registry_task_timeout_kills_function_and_descendants(office, tmp_path, 
     asyncio.run(exercise())
 
 
-def test_in_process_service_instance_is_shared_with_agent(office, monkeypatch):
+def test_in_process_service_instance_is_shared_with_agent(office, worker_model):
     class Counter:
         def __init__(self):
             self.value = 0
@@ -459,12 +453,11 @@ def test_in_process_service_instance_is_shared_with_agent(office, monkeypatch):
     app, _ = office
     counter = app.manage(Counter())
     app.expose(counter.next_value, execution="in_process")
-    monkeypatch.setenv("SMOLAGENTS_PLANNING_INTERVAL", "0")
-    monkeypatch.setattr("quant_mcp.agent.registered.build_model", lambda timeout: scripted_model([
+    worker_model([
         'value = next_value()\n'
         'final_answer({"task_type":"analysis", "summary":"Read the shared counter", '
         '"metrics":{"value":value}})',
-    ]))
+    ])
 
     async def exercise():
         direct = (await app.mcp.call_tool("next_value", {}))[1]

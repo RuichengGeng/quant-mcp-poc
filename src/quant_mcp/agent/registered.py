@@ -1,9 +1,7 @@
 """CodeAgent composes the explicitly exposed functions, with no source discovery."""
 from __future__ import annotations
 
-import asyncio
 import base64
-import importlib
 import inspect
 import functools
 from contextvars import copy_context
@@ -12,36 +10,72 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
-from quant_mcp.agent.model import env_int, build_model
+from quant_mcp.agent.model import build_model, env_int, load_model_factory
 from quant_mcp.artifacts import ArtifactStore
-from quant_mcp.function_process import call_function
+from quant_mcp.catalog import Catalog
+from quant_mcp.function_host import FunctionHost
+from quant_mcp.knowledge import load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, new_task_id, timestamp
+from quant_mcp.scripts import case_path, execute, load_scripts, make_case, parse_script, save
 from quant_mcp.tracing import operation, set_outcome
+from quant_mcp.values import differences, plain
 from quant_mcp.agent.model import instrument_model, restore_model
 
 
+HELPER_NAMES = frozenset({"final_answer", "write_artifact", "read_written_artifact",
+                          "search_tools", "describe_tool", "read_knowledge", "save_script_draft"})
+
 INSTRUCTIONS = """Solve the request by composing the registered functions in Python.
+First decide whether the request is complete. If a choice that changes the answer is
+missing (a strike, expiry, volume, size of a shock, which portfolio) and no tool,
+knowledge file or convention gives it, do not choose one yourself, not even as an
+"indicative" assumption: answer 'needs_input' at once and list everything you need.
+Do use documented defaults, and details that tools can look up; state them in assumptions.
+Then work in this order:
+1. Check the approved scripts, if any are listed. They are tested and reviewed: call
+   one like a function when it fits the request, after reading its "Not for" note. Use
+   it inside your own code when it covers part of the request. If a close one does not
+   fit, say why in assumptions. Name the script and its arguments in the summary.
+2. Check the knowledge list below. If a file fits the request, print
+   read_knowledge(name) in its own first step and follow it in later steps.
+3. Choose tools from the tool list. Use search_tools(query, category) when the right
+   one is not listed and describe_tool(name) when its arguments or units are unclear.
+4. Call the tools, check the results, then answer.
 Use their documented arguments and units. You may loop, branch, retain variables
 between code actions, aggregate results and format reports. Call functions directly
 by their tool names; do not import office libraries, inspect repositories, or invent
-missing domain algorithms. There are no source-search tools or run_python tool.
-Function results are JSON-compatible values. Repair errors using tool observations.
+missing domain algorithms.
+Function results are JSON-compatible values. Load rows into pandas to clean, join and
+aggregate them, and convert nothing by hand: DataFrames and numpy values are accepted
+as tool arguments and in final_answer. Print only small summaries such as shape, head()
+or totals, never whole tables, because everything printed is read by the model. Repair
+errors using tool observations. The interpreter has no yield, match, nonlocal or := and
+cannot open files; df.to_csv(index=False) returns text for write_artifact.
 Use write_artifact to save reports (UTF-8 text or base64 binary); inspect your saved
 reports with read_written_artifact. Only these helpers write/read task output files.
+Every reply needs one <code> block: text without code wastes a step, also at the end.
 End with final_answer containing a dictionary:
 {"task_type": "analysis", "summary": "...", "metrics": {}, "assumptions": []}.
+Start the summary with the direct answer and keep it under about 100 words. Put in
+metrics what was asked for, under the names the user gave. Use only these four keys.
 Analysis requires at least one successful registered function call. Compute the
 reported values from the actual results. Artifacts are attached automatically.
-For greetings or conceptual questions use task_type='no_action'. For essential
+For greetings or conceptual questions use task_type='no_action', and base
+explanations of domain concepts on the knowledge files where one fits. For essential
 missing inputs use 'needs_input'; for missing capabilities use 'unsupported'.
 Do not claim these types as completed calculations. Do not repeat side-effecting
 calls blindly after errors. Keep planning brief and proportional to the request.
 """
+
+SAVE_SCRIPT = """The user wants to reuse this analysis. After you have checked the results, call
+save_script_draft once, then final_answer. Write one clean script: a run function that
+takes everything that can change (dates, names, confidence) as typed arguments, calls
+the registered tools and returns a dictionary. Do not copy data or results into it."""
 
 
 class Answer(BaseModel):
@@ -64,30 +98,40 @@ def _input_type(schema: dict, definitions: dict) -> str | list[str]:
     return schema.get("type", "any")
 
 
+def bind_arguments(spec: dict, args: tuple, kwargs: dict) -> dict:
+    """Match a call to the schema, without importing the domain module."""
+    schema = spec["input_schema"]
+    required = schema.get("required", [])
+    fields = sorted(schema["properties"], key=lambda name: name not in required)
+    signature = inspect.Signature([
+        inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          default=inspect.Parameter.empty if name in required else None)
+        for name in fields
+    ])
+    return to_jsonable_python(plain(dict(signature.bind(*args, **kwargs).arguments)))
+
+
 def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                         timeout_seconds: int, *, model=None, trace: RunContext | None = None,
-                        function_callables: dict[str, Any] | None = None,
-                        event_loop=None) -> dict:
-    """Run CodeAgent with registered callables, normally in the server process.
+                        call_server: Callable[[str, dict], Any] | None = None,
+                        categories: dict[str, str] | None = None,
+                        knowledge_dirs: list[str] | None = None,
+                        scripts_dir: str | None = None, agent_imports: list[str] | None = None,
+                        save_script: bool = False, model_factory: str | None = None) -> dict:
+    """Run CodeAgent over the registry, normally inside a task worker process.
 
-    The optional import fallback supports the standalone isolated task launcher.
+    call_server(name, arguments) reaches functions that must stay in the server.
     """
-    if function_callables is None:
-        function_callables = {}
-        for spec in functions:
-            target = spec.get("target")
-            if not target:
-                raise ValueError("In-process registered functions cannot run in an isolated task process")
-            module, name = target.split(":", 1)
-            function_callables[spec["name"]] = getattr(importlib.import_module(module), name)
     trace = trace or RunContext(artifacts_dir.resolve(), uuid.uuid4().hex, "coding_agent", "run_coding_task")
     token = current_run.set(trace)
     try:
         with operation("agent.run", **{"quant_mcp.request_id": trace.request_id}):
             result = _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds,
                                           model=model, trace=trace,
-                                          function_callables=function_callables or {},
-                                          event_loop=event_loop)
+                                          call_server=call_server, categories=categories or {},
+                                          knowledge_dirs=knowledge_dirs or [], scripts_dir=scripts_dir,
+                                          agent_imports=agent_imports or [], save_script=save_script,
+                                          model_factory=model_factory)
             set_outcome(result["status"])
             return result
     finally:
@@ -96,7 +140,8 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
 
 
 def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, model, trace,
-                         function_callables, event_loop):
+                         call_server, categories, knowledge_dirs, scripts_dir, agent_imports, save_script,
+                         model_factory):
     # smolagents executes generated code in its own thread. Capture the agent
     # span and run metadata here, then enter a fresh context for each tool call.
     execution_context = copy_context()
@@ -116,12 +161,16 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
     deadline = time.monotonic() + timeout_seconds
     calls: list[dict] = []
     outputs: dict[str, dict] = {}
+    knowledge_used: list[str] = []
+    scripts_used: list[str] = []
+    drafts: list[str] = []
     action_count = 0
     agent = None
     active_model = None
     response = {"status": "failed", "task_type": "failed", "summary": "Agent did not complete",
-                "metrics": {}, "assumptions": [], "artifacts": []}
-    python_paths = tuple(Path(p).resolve() for p in sys.path)
+                "metrics": {}, "assumptions": [], "artifacts": [], "knowledge_used": knowledge_used,
+                "scripts_used": scripts_used}
+    host = FunctionHost(tuple(Path(p).resolve() for p in sys.path))
 
     def remaining() -> float:
         seconds = deadline - time.monotonic()
@@ -130,15 +179,17 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         return seconds
 
     def validate_answer(value):
-        answer = Answer.model_validate(value)
+        answer = Answer.model_validate(plain(value))
         if not answer.summary.strip():
             raise ValueError("summary must not be blank")
         if answer.task_type == "analysis" and not any(c["status"] == "success" for c in calls):
             raise ValueError("Call a registered function successfully before claiming analysis completion")
         if answer.task_type == "no_action" and calls:
             raise ValueError("Use an analysis, needs_input or unsupported answer after executing functions")
-        if answer.task_type != "analysis" and answer.metrics:
-            raise ValueError("Only an analysis answer can report calculated metrics")
+        if answer.task_type != "analysis":
+            answer.metrics = {}  # Only an analysis reports calculated metrics.
+        if save_script and answer.task_type == "analysis" and not drafts:
+            raise ValueError("Call save_script_draft successfully before the final answer")
         json.dumps(answer.model_dump(mode="json"), allow_nan=False)
         return answer
 
@@ -147,6 +198,13 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         from smolagents import CodeAgent, Tool, tool
         from smolagents.memory import ActionStep
         from smolagents.monitoring import AgentLogger
+        from quant_mcp.interpreter import STANDARD_IMPORTS, Interpreter
+
+        knowledge = load_knowledge(knowledge_dirs)
+        scripts, withheld = load_scripts(scripts_dir, functions, HELPER_NAMES)
+        if withheld:
+            emit_event(trace, "scripts_withheld", scripts=withheld)
+        catalog = Catalog(functions, categories, knowledge, scripts)
 
         class RegisteredTool(Tool):
             skip_forward_signature_validation = True
@@ -155,7 +213,6 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             def __init__(self, spec):
                 self.spec = spec
                 self.name = spec["name"]
-                self.function = function_callables[self.name]
                 schema = spec["input_schema"]
                 self.description = spec["description"] + "\nArgument JSON schema: " + json.dumps(schema)
                 self.inputs = {
@@ -164,7 +221,6 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                            **({"nullable": True} if name not in schema.get("required", []) else {})}
                     for name, field in schema["properties"].items()
                 }
-                self.signature = inspect.signature(self.function, eval_str=True)
                 super().__init__()
 
             @in_agent_context
@@ -181,31 +237,15 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                     emit_event(trace, "function_call_started", function=self.name, call_id=entry["call_id"])
                     (workspace / "function_calls.json").write_text(json.dumps(calls, indent=2))
                     try:
-                        arguments = self.signature.bind(*args, **kwargs).arguments
+                        arguments = bind_arguments(self.spec, args, kwargs)
                         if self.spec.get("execution") == "in_process":
-                            if inspect.iscoroutinefunction(self.function):
-                                if event_loop is None:
-                                    value = asyncio.run(self.function(**arguments))
-                                else:
-                                    future = asyncio.run_coroutine_threadsafe(
-                                        self.function(**arguments), event_loop,
-                                    )
-                                    try:
-                                        value = future.result(timeout=budget)
-                                    except TimeoutError:
-                                        future.cancel()
-                                        raise
-                            else:
-                                value = self.function(**arguments)
-                                if time.monotonic() - started > budget:
-                                    raise TimeoutError("In-process function exceeded its timeout")
-                            value = to_jsonable_python(value)
+                            if call_server is None:
+                                raise RuntimeError("This function is only available through the server")
+                            value = call_server(self.name, arguments)
                         else:
-                            value = asyncio.run(call_function(
-                                self.spec["target"], arguments, python_paths=python_paths,
-                                log_path=workspace / "function_logs" / f"{entry['call_id']}.log",
-                                timeout_seconds=budget,
-                            ))
+                            value = host.call(
+                                self.spec["target"], arguments, timeout_seconds=budget,
+                                log_path=workspace / "function_logs" / f"{entry['call_id']}.log")
                         entry["status"] = "success"
                         return value
                     except Exception as exc:
@@ -267,7 +307,89 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                 raise ValueError("Only reports written by this task can be read")
             return ArtifactStore(artifacts_dir).read(task_id, name, offset, max_bytes, encoding)
 
-        for helper in (write_artifact, read_written_artifact):
+        @tool
+        def search_tools(query: str = "", category: str = "", limit: int = 15) -> dict:
+            """Find approved scripts, registered tools and knowledge files by keywords and/or category.
+
+            Args:
+                query: Keywords such as "term structure". Empty lists the whole category.
+                category: A category such as analytics, including its subcategories. Empty searches all.
+                limit: Maximum number of tools, between 1 and 50.
+            """
+            return catalog.search(query, category, limit)
+
+        @tool
+        def describe_tool(name: str) -> str:
+            """Return a tool's full documentation, units and argument schema, or a script's source.
+
+            Args:
+                name: The name of the tool or approved script.
+            """
+            return catalog.describe(name)
+
+        @tool
+        def read_knowledge(name: str) -> str:
+            """Return a knowledge file with domain definitions, conventions and procedures.
+
+            Args:
+                name: The file's name from the knowledge list.
+            """
+            content = knowledge.read(name)
+            if name not in knowledge_used:
+                knowledge_used.append(name)
+                emit_event(trace, "knowledge_read", knowledge=name)
+            return content
+
+        @tool
+        def save_script_draft(name: str, category: str, description: str, code: str, arguments: dict,
+                              expected: Any, use_when: str = "", not_for: str = "") -> dict:
+            """Save a reusable script for a person to review. Only use it when asked to save a script.
+
+            The script runs in a clean interpreter and must reproduce your result.
+
+            Args:
+                name: A valid Python identifier, e.g. var_change_by_desk.
+                category: Lowercase category, e.g. risk or analytics/pricing.
+                description: One sentence on what the script calculates.
+                code: Python source with a function such as run(trader: str, as_of: str) -> dict.
+                    Every argument needs a type.
+                arguments: The run arguments that describe the current request.
+                expected: The numbers you already checked, under the keys that run returns. Leave
+                    out notes and labels; run may return more than this.
+                use_when: Typical questions it answers.
+                not_for: Similar questions it must not be used for.
+            """
+            header = {"category": category, "description": description, "use_when": use_when, "not_for": not_for}
+            lines = [f"{key}: " + " ".join(text.replace("\\", "/").replace('"""', "'").split())
+                     for key, text in header.items() if text.strip()]
+            script = parse_script(name, '"""\n' + "\n".join(lines) + '\n"""\n' + code.strip() + "\n")
+            if name in registry or name in HELPER_NAMES:
+                raise ValueError(f"{name} is the name of a tool; choose another name")
+            result = execute(script, arguments, registry, agent_imports, remaining())
+            problems = [line for line in differences(plain(expected), result) if not line.endswith(" is new")]
+            if problems:
+                raise ValueError("run does not return the expected result: " + "; ".join(problems[:10]))
+            path = workspace / "outputs/scripts" / f"{name}.py"
+            save(path, script, make_case(script, arguments, result, functions, task_id=task_id))
+            for file in (path, case_path(path)):
+                relative = file.relative_to(workspace).as_posix()
+                outputs[relative] = {"name": file.relative_to(workspace / "outputs").as_posix(), "path": relative}
+            drafts.append(name)
+            emit_event(trace, "script_drafted", script=name)
+            return {"saved": name, "status": "draft, waiting for a person to approve it"}
+
+        def script_callable(script):
+            def run_script(*args, **kwargs):
+                arguments = bind_arguments(script.spec, args, kwargs)
+                if script.name not in scripts_used:
+                    scripts_used.append(script.name)
+                emit_event(trace, "script_started", script=script.name)
+                return execute(script, arguments, registry, agent_imports, remaining())
+            return in_agent_context(run_script)
+
+        helpers = [write_artifact, read_written_artifact, search_tools, describe_tool, read_knowledge,
+                   save_script_draft]
+        for helper in helpers:
             helper.forward = in_agent_context(helper.forward)
 
         def check_answer(value, memory, agent):
@@ -275,9 +397,16 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             validate_answer(value)
             return True
 
+        max_steps = env_int("SMOLAGENTS_MAX_STEPS", 12)
+
         def record_action(step, agent):
             nonlocal action_count
             action_count += 1
+            left = max_steps - action_count
+            if 1 <= left <= 3:
+                step.observations = (step.observations or "") + (
+                    f"\nOnly {left} step(s) left. Unless a requested result is still missing, reply now with a "
+                    "<code> block that calls final_answer; without it the user gets nothing.")
             directory = workspace / "agent_actions"
             directory.mkdir(exist_ok=True)
             if step.code_action:
@@ -288,32 +417,50 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                        code_file=f"agent_actions/action_{action_count:03d}.py" if step.code_action else None)
             remaining()
 
-        active_model = instrument_model(model if model is not None else build_model(timeout_seconds), trace)
+        instructions = "\n\n".join(filter(None, [
+            INSTRUCTIONS, SAVE_SCRIPT if save_script else "", knowledge.always,
+            "# Approved scripts\n" + catalog.scripts_overview(prompt) if scripts else "",
+            "# Knowledge files\n" + knowledge.index() if knowledge.topics else "",
+            "# Registered tools\n" + catalog.overview(),
+        ]))
+        # Registered tools go straight to the interpreter, not to the agent's tool
+        # list, because smolagents would print every one in full in its prompts.
+        registry = {spec["name"]: RegisteredTool(spec) for spec in functions}
+        if model is None:
+            model = (load_model_factory(model_factory) if model_factory else build_model)(timeout_seconds)
+        active_model = instrument_model(model, trace)
         agent = CodeAgent(
-            tools=[*(RegisteredTool(spec) for spec in functions), write_artifact, read_written_artifact],
+            tools=helpers,
             model=active_model,
-            instructions=INSTRUCTIONS, add_base_tools=False,
-            max_steps=env_int("SMOLAGENTS_MAX_STEPS", 12),
-            planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 3, minimum=0) or None,
-            executor_kwargs={"timeout_seconds": min(timeout_seconds, 120)},
+            instructions=instructions, add_base_tools=False,
+            max_steps=max_steps,
+            planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 0, minimum=0) or None,
+            additional_authorized_imports=[*STANDARD_IMPORTS[:2], *agent_imports],  # Shown in the prompt.
+            executor=Interpreter(agent_imports,
+                                 {**registry, **{name: script_callable(s) for name, s in scripts.items()}},
+                                 timeout_seconds=min(timeout_seconds, 120)),
             final_answer_checks=[check_answer], return_full_result=True,
             step_callbacks={ActionStep: record_action},
             logger=AgentLogger(console=Console(stderr=True)),
         )
         for key in ("initial_plan", "update_plan_post_messages"):
-            agent.prompt_templates["planning"][key] += "\n\n" + INSTRUCTIONS
+            # These are Jinja templates; quote our text so braces in it stay literal.
+            agent.prompt_templates["planning"][key] += (
+                "\n\n{{ " + json.dumps(instructions, ensure_ascii=False) + " }}")
         (workspace / "agent_instruction.md").write_text(agent.system_prompt + "\n\n" + prompt)
         result = agent.run(prompt)
         if result.state != "success":
             raise RuntimeError(f"smolagents stopped: {result.state}")
         answer = validate_answer(result.output)
         response = {"status": "failed" if answer.task_type == "unsupported" else "success",
-                    **answer.model_dump(mode="json"), "artifacts": list(outputs.values())}
+                    **answer.model_dump(mode="json"), "artifacts": list(outputs.values()),
+                    "knowledge_used": knowledge_used, "scripts_used": scripts_used}
     except ImportError as exc:
         response["summary"] = f"Dependency unavailable: {exc}. Install the framework's required dependencies and your function packages."
     except Exception as exc:
         response["summary"] = f"{type(exc).__name__}: {exc}"
     finally:
+        host.close()
         if active_model is not None:
             restore_model(active_model)
         if agent is not None:

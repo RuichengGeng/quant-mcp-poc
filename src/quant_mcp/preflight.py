@@ -63,7 +63,7 @@ def spawn_stage(arguments, folder, label, timeout, *, env=None, cwd=None):
     return None
 
 
-def agent_checks():
+def agent_checks(model_factory=None):
     rows = []
     environment = os.environ.copy()
     try:
@@ -79,6 +79,9 @@ def agent_checks():
         # probe must not silently change the application's effective settings.
         os.environ.clear()
         os.environ.update(environment)
+    if model_factory:
+        rows.append(check("agent.model", "PASS", f"The agent's model comes from {model_factory}; it was not called."))
+        return rows
     key = os.getenv("SMOLAGENTS_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
     if not key or not key.strip():
         rows.append(check("agent.credentials", "WARN", "No model API key configured.",
@@ -143,6 +146,11 @@ def inspect_application(server, attribute, folder, timeout):
             traceback.print_exc()
             rows.append(check("artifacts", "FAIL", f"Artifacts directory is not writable ({type(exc).__name__}).",
                               "Choose a writable artifacts_dir or correct its filesystem permissions."))
+        if app.scripts_dir is not None:
+            offered, withheld = app.load_scripts()
+            rows.append(check("scripts", "WARN" if withheld else "PASS", f"{len(offered)} approved scripts are offered."
+                              + "".join(f" Withheld {name}: {reason}." for name, reason in withheld.items()),
+                              "Run quant-mcp-scripts <server.py> test, or record a new test." if withheld else None))
         request = folder / "imports-request.json"
         output = folder / "imports-result.json"
         request.write_text(json.dumps({"functions": app._functions}), encoding="utf-8")
@@ -151,7 +159,7 @@ def inspect_application(server, attribute, folder, timeout):
         error = spawn_stage(["_imports", str(request), str(output)], folder, "imports", timeout,
                             env=env, cwd=folder)
         rows.extend([error] if error else json.loads(output.read_text()))
-        rows.extend(agent_checks())
+        rows.extend(agent_checks(app.model_factory))
         rows.append(check("telemetry", "PASS", "Application telemetry setup completed; backend delivery was not tested."
                           if app.mcp.telemetry_setup else "No telemetry setup hook requested; progress logs work without an SDK."))
     except Exception as exc:
@@ -163,6 +171,9 @@ def inspect_application(server, attribute, folder, timeout):
 def inspect_imports(request):
     rows = []
     for spec in request["functions"]:
+        if spec["target"] is None:
+            rows.append(check("function.import", "PASS", f"{spec['name']} runs in the server process; no worker import needed."))
+            continue
         try:
             module, name = spec["target"].split(":", 1)
             function = getattr(importlib.import_module(module), name)

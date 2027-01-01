@@ -114,7 +114,7 @@ def test_preflight_reports_unwritable_artifacts(application):
 
 def test_preflight_bounds_a_server_that_never_speaks_mcp(application):
     application.write_text(application.read_text().replace('    app.run()', '    import time\n    time.sleep(60)'))
-    result, report = run_check(application, '--timeout', '2')
+    result, report = run_check(application, '--timeout', '5')
     assert result.returncode == 1
     assert next(c for c in report['checks'] if c['name'] == 'mcp.stdio')['status'] == 'FAIL'
 
@@ -134,3 +134,10 @@ def test_preflight_catches_imports_that_depend_on_server_working_directory(appli
     assert result.returncode == 1
     assert next(c for c in report['checks'] if c['name'] == 'application')['status'] == 'PASS'
     assert next(c for c in report['checks'] if c['name'] == 'function.import')['status'] == 'FAIL'
+
+
+def test_in_process_functions_need_no_worker_import():
+    from quant_mcp.preflight import inspect_imports
+
+    rows = inspect_imports({"functions": [{"name": "get_quote", "target": None}]})
+    assert [row["status"] for row in rows] == ["PASS"]

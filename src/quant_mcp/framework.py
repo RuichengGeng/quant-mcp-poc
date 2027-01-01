@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import asyncio
 import importlib
+import importlib.util
 import inspect
 import os
 import keyword
@@ -19,9 +20,15 @@ from mcp.types import ToolAnnotations
 from opentelemetry.trace import SpanKind
 
 from quant_mcp.artifacts import ArtifactStore
+from quant_mcp.catalog import GENERAL
 from quant_mcp.function_process import call_function
-from quant_mcp.agent.registered import run_registered_task
+from quant_mcp.agent.model import load_model_factory
+from quant_mcp.agent.registered import HELPER_NAMES
+from quant_mcp.bridge import encode_reply
+from quant_mcp.knowledge import BUILTIN_DIR, load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
+from quant_mcp.scripts import load_scripts
+from quant_mcp.tasks import CodingTasks
 from quant_mcp.tracing import configure_telemetry, flush_telemetry, operation, set_outcome
 
 class _TracedMCP(FastMCP):
@@ -110,51 +117,108 @@ class MCPFramework:
     """
 
     def __init__(self, name: str, *, artifacts_dir: str | Path,
-                 max_concurrent_calls: int = 2,
-                 max_timeout_seconds: int = 300, telemetry_setup: str | None = None, **mcp_options):
-        if max_concurrent_calls < 1 or max_timeout_seconds < 1:
+                 max_concurrent_calls: int = 2, max_concurrent_tasks: int = 2,
+                 max_timeout_seconds: int = 300, telemetry_setup: str | None = None,
+                 categories: dict[str, str] | None = None,
+                 knowledge_dir: str | Path | None = None, builtin_knowledge: bool = True,
+                 scripts_dir: str | Path | None = None,
+                 agent_imports: tuple[str, ...] = ("numpy", "pandas"),
+                 model_factory: str | None = None,
+                 **mcp_options):
+        """categories maps the allowed tool categories to descriptions; omit it to
+        allow any. knowledge_dir adds your Markdown files to the built-in ones and
+        replaces those with the same name. scripts_dir holds approved scripts.
+        agent_imports are the packages that generated code may import. model_factory
+        is a 'module:function' that builds the agent's smolagents Model, instead of
+        the SMOLAGENTS_*/DEEPSEEK_* settings.
+        """
+        if max_concurrent_calls < 1 or max_concurrent_tasks < 1 or max_timeout_seconds < 1:
             raise ValueError("Concurrency and timeout limits must be positive")
+        self.categories = dict(categories) if categories else None
+        self.knowledge_dirs = [str(Path(path).expanduser().resolve()) for path in
+                               ([BUILTIN_DIR] if builtin_knowledge else []) + ([knowledge_dir] if knowledge_dir else [])]
+        self.scripts_dir = Path(scripts_dir).expanduser().resolve() if scripts_dir else None
+        if self.scripts_dir is not None and not self.scripts_dir.is_dir():
+            raise ValueError(f"scripts_dir does not exist: {self.scripts_dir}")
+        self.agent_imports = list(agent_imports)
+        for package in self.agent_imports:
+            if importlib.util.find_spec(package) is None:
+                raise ValueError(f"agent_imports package is not installed: {package}")
+        if model_factory is not None:
+            load_model_factory(model_factory)
+        self.model_factory = model_factory
+        load_knowledge(self.knowledge_dirs)  # Report mistakes at startup, not in a task.
         configure_telemetry(telemetry_setup)
         setup_progress_logging()
         self._functions: list[dict] = []
-        self._function_callables: dict[str, Callable] = {}
+        self._server_functions: dict[str, tuple[Callable, Any, int]] = {}
         self._managed_resources: list[Any] = []
         self.artifacts = ArtifactStore(Path(artifacts_dir))
         self.max_timeout_seconds = max_timeout_seconds
         self.max_concurrent_calls = max_concurrent_calls
         self.telemetry_setup = telemetry_setup
         self._active = 0
+        self.tasks = CodingTasks(self.artifacts.root, max_concurrent_tasks)
         self._names: set[str] = set()
         self._modes: dict[str, str] = {}
         self.mcp = _TracedMCP(name, self.artifacts.root, self._modes, telemetry_setup, **mcp_options)
 
-        async def run_coding_task(prompt: str, timeout_seconds: int = min(300, self.max_timeout_seconds)) -> dict:
+        async def run_coding_task(prompt: str, timeout_seconds: int = min(300, self.max_timeout_seconds),
+                                  wait_seconds: int = 45, save_script: bool = False) -> dict:
             """Use smolagents to compose the exposed functions in Python.
 
-            Returns task_id, status, summary, metrics and artifacts. Read saved
-            results with get_task_result/list_artifacts/read_artifact afterwards.
-            Code runs locally with the server's permissions.
+            Returns task_id, status, summary, metrics and artifacts. If the task
+            needs longer than wait_seconds, status is "running": keep the task_id
+            and call get_task_result until it finishes. Do not start it again.
+            Read saved files with list_artifacts/read_artifact afterwards.
+            Set save_script when the user wants to repeat this analysis later: the
+            agent also drafts a reusable script for the server's owner to approve.
+            Code runs in a separate process with the server's permissions.
             """
             if not prompt.strip():
                 raise ValueError("prompt must not be empty")
             self._check_timeout(timeout_seconds)
+            self._check_wait(wait_seconds)
             trace = current_run.get()
             if trace is None:
                 raise RuntimeError("Coding task requires an active MCP request context")
-            import anyio
-            return await anyio.to_thread.run_sync(functools.partial(
-                run_registered_task, prompt, list(self._functions), self.artifacts.root,
-                timeout_seconds, function_callables=dict(self._function_callables),
-                event_loop=asyncio.get_running_loop(), trace=trace,
-            ))
+            if self.tasks.busy:
+                trace.status = "rejected"
+                emit_event(trace, "request_rejected", reason="server_busy")
+                raise RuntimeError("Server busy with other coding tasks; retry later")
+            task_id = self.tasks.start(
+                trace, prompt, timeout_seconds, functions=list(self._functions),
+                python_paths=self._python_paths(), call=self._call_server_function,
+                catalog={"categories": self.categories or {}, "knowledge_dirs": self.knowledge_dirs,
+                         "scripts_dir": str(self.scripts_dir) if self.scripts_dir else None,
+                         "agent_imports": self.agent_imports, "save_script": save_script,
+                         "model_factory": self.model_factory})
+            try:
+                return await self.tasks.wait(task_id, wait_seconds) or self.tasks.status(task_id)
+            except asyncio.CancelledError:
+                # The caller never received the ID, so nobody could collect this.
+                self.tasks.cancel(task_id)
+                raise
 
         def list_tasks(limit: int = 20) -> list[dict]:
             """List recent task IDs; use get_task_result for their status and summary."""
             return self.artifacts.list_tasks(limit)
 
-        def get_task_result(task_id: str) -> dict:
-            """Read a saved task's structured result, metrics and artifact references."""
-            return self.artifacts.result(task_id)
+        async def get_task_result(task_id: str, wait_seconds: int = 0) -> dict:
+            """Read a task's structured result, metrics and artifact references.
+
+            An unfinished task returns status "running". Set wait_seconds (for
+            example 30) to wait for it instead of calling repeatedly.
+            """
+            self._check_wait(wait_seconds)
+            await self.tasks.wait(task_id, wait_seconds)
+            return self.tasks.status(task_id) or await asyncio.to_thread(self.artifacts.result, task_id)
+
+        async def cancel_task(task_id: str) -> dict:
+            """Stop a running coding task. Finished tasks are left unchanged."""
+            if not self.tasks.cancel(task_id):
+                raise ValueError("Task is not running on this server")
+            return {"task_id": task_id, "status": "cancelling"}
 
         def list_artifacts(task_id: str, offset: int = 0, limit: int = 100) -> dict:
             """List a task's files, relative filenames, sizes and MIME types."""
@@ -169,14 +233,45 @@ class MCPFramework:
             """
             return self.artifacts.read(task_id, filename, offset, max_bytes, encoding)
 
-        for function in (run_coding_task, list_tasks, get_task_result, list_artifacts, read_artifact):
-            self._register(function, read_only=function is not run_coding_task,
-                           limited=function is run_coding_task,
+        for function in (run_coding_task, cancel_task, list_tasks, get_task_result,
+                         list_artifacts, read_artifact):
+            self._register(function, read_only=function not in (run_coding_task, cancel_task),
                            mode="coding_agent" if function is run_coding_task else "artifact")
 
     def _check_timeout(self, timeout_seconds: int) -> None:
         if not 1 <= timeout_seconds <= self.max_timeout_seconds:
             raise ValueError(f"timeout_seconds must be 1..{self.max_timeout_seconds}")
+
+    def _check_wait(self, wait_seconds: int) -> None:
+        if not 0 <= wait_seconds <= self.max_timeout_seconds:
+            raise ValueError(f"wait_seconds must be 0..{self.max_timeout_seconds}")
+
+    async def _call_server_function(self, name: str, arguments: dict) -> bytes:
+        """Run an in-process function for a task worker, off the event loop."""
+        import anyio
+        from pydantic_core import to_jsonable_python
+
+        if name not in self._server_functions:
+            raise ValueError(f"Unknown in-process function: {name}")
+        function, metadata, timeout_seconds = self._server_functions[name]
+        # Validate like a direct MCP call, including nested Pydantic arguments.
+        kwargs = metadata.arg_model.model_validate(arguments).model_dump_one_level()
+
+        def encode(value):
+            return encode_reply(to_jsonable_python(value))
+
+        # Large results are encoded in the thread too. A timed-out sync function
+        # cannot be killed; its thread finishes in the background.
+        with anyio.fail_after(timeout_seconds):
+            if inspect.iscoroutinefunction(function):
+                value = await function(**kwargs)
+                return await anyio.to_thread.run_sync(encode, value, abandon_on_cancel=True)
+            return await anyio.to_thread.run_sync(
+                lambda: encode(function(**kwargs)), abandon_on_cancel=True)
+
+    def load_scripts(self):
+        """Return approved scripts that are offered, and the reason others are withheld."""
+        return load_scripts(self.scripts_dir, self._functions, HELPER_NAMES)
 
     def manage(self, resource: Any) -> Any:
         """Register an app-owned service for cleanup when the server stops.
@@ -254,13 +349,15 @@ class MCPFramework:
 
     def expose(self, function: Callable, *, name: str | None = None,
                read_only: bool = False, timeout_seconds: int = 60,
-               execution: str = "isolated") -> Callable:
+               execution: str = "isolated", category: str | None = None) -> Callable:
         """Expose a typed function or service method to MCP and smolagents.
 
         Functions should return JSON-compatible values (or Pydantic models).
         The same callable, name, documentation and schema are used by both MCP
         and CodeAgent. The default isolated mode starts a fresh process per call.
         Use execution="in_process" for functions that should share app resources.
+        category groups tools for the coding agent; "analytics/pricing" is a
+        subcategory of "analytics".
         """
         self._check_timeout(timeout_seconds)
         if execution not in {"isolated", "in_process"}:
@@ -271,8 +368,12 @@ class MCPFramework:
         tool_name = name or function.__name__
         if not tool_name.isidentifier() or keyword.iskeyword(tool_name):
             raise ValueError("Tool name must be a valid Python identifier")
-        if tool_name in {"final_answer", "write_artifact", "read_written_artifact"}:
+        if tool_name in HELPER_NAMES:
             raise ValueError(f"Reserved agent tool name: {tool_name}")
+        if category is None:
+            category = GENERAL
+        elif self.categories is not None and category not in self.categories:
+            raise ValueError(f"Unknown category {category!r}; declared: {', '.join(self.categories)}")
         import_target = None
         if execution == "isolated":
             if (not inspect.isfunction(function) or function.__qualname__ != function.__name__
@@ -335,14 +436,16 @@ class MCPFramework:
         invoke.__signature__ = signature
         self._register(invoke, name=name, read_only=read_only, limited=True)
         from mcp.server.fastmcp.utilities.func_metadata import func_metadata
+        metadata = func_metadata(function)
         self._functions.append({
-            "name": tool_name, "target": import_target,
+            "name": tool_name, "target": import_target, "category": category,
             "description": inspect.getdoc(function) or f"Call {tool_name}.",
-            "input_schema": func_metadata(function).arg_model.model_json_schema(),
+            "input_schema": metadata.arg_model.model_json_schema(),
             "timeout_seconds": timeout_seconds,
             "execution": execution,
         })
-        self._function_callables[tool_name] = function
+        if execution == "in_process":
+            self._server_functions[tool_name] = (function, metadata, timeout_seconds)
         return function
 
     def run(self, transport: str = "stdio") -> None:

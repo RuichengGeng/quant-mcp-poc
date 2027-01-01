@@ -8,7 +8,8 @@ dependencies = [
     "anyio>=4.5",
     "pydantic>=2.11",
     "opentelemetry-api>=1.30,<2",
-    "smolagents[openai]>=1.26,<2",
+    "pandas>=2.2,<4",
+    "smolagents[openai]>=1.26,<1.27",
 ]
 
 [project.optional-dependencies]
@@ -34,9 +35,13 @@ build-backend = "setuptools.build_meta"
 
 [project.scripts]
 quant-mcp-test = "quant_mcp.testing.cli:main"
+quant-mcp-scripts = "quant_mcp.scripts_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+quant_mcp = ["builtin_knowledge/**/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "examples"]

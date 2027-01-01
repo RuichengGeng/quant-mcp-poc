@@ -14,7 +14,10 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Quick start](#quick-start-run-the-included-example)
 - [Pre-flight check](#pre-flight-check)
 - [Request workflow](#what-happens-when-a-user-asks-a-question)
+- [Risk desk walkthrough](#risk-desk-walkthrough): **start here to build your own**
 - [Integrate your own library](#integrate-your-own-library)
+- [Tool categories and knowledge](#tool-categories-and-knowledge)
+- [pandas and saved scripts](#pandas-and-saved-scripts)
 - [Model configuration](#configure-the-model)
 - [MCP tools, results and artifacts](#mcp-tools-and-task-results)
 - [Logging and OpenTelemetry](#logging-and-tracing)
@@ -23,6 +26,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Deployment boundaries](#deployment-boundaries)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
+- [To do](#to-do)
 
 ## Register once, use two ways
 
@@ -95,7 +99,7 @@ even a blank line is sent to the JSON-RPC parser and produces an `Invalid JSON`
 error. Send questions through your connected MCP client instead.
 
 The client should discover `price_option_t`, `calc_greeks_t`, `get_quote`,
-`get_quote_isolated`, and the [five built-in tools](#mcp-tools-and-task-results).
+`get_quote_isolated`, and the [six built-in tools](#mcp-tools-and-task-results).
 Try a [direct calculation, then a scenario report](#pricing-example).
 
 ## Pre-flight check
@@ -300,15 +304,122 @@ By default, it starts a fresh child process. Functions registered with
 `execution="in_process"` run in the server process and can share app resources.
 Direct calls make **no internal model call**.
 
-For a coding task, CodeAgent receives the exposed function names, schemas and
-docstrings. It writes and executes Python, inspects observations, and can repair
+For a coding task, CodeAgent receives the [knowledge list and categorised
+tools](#tool-categories-and-knowledge). It writes and executes Python, inspects observations, and can repair
 errors. Variables persist between its code actions within that task. It calls
 function wrappers directly—there is no MCP round trip back to its own server—and
 can save reports with artifact helpers. It does not browse repositories or import
-your office modules into its code interpreter. The agent runs in the server
-process and calls the same registered function objects as direct MCP calls.
-Isolated functions still run in fresh child processes; in-process functions share
-the server's resources.
+your office modules into its code interpreter. Each coding task runs in its own worker
+process, so it does not slow down or block direct tool calls. A task runs all its
+isolated functions in one reused child process; in-process functions stay in the server, and the
+worker calls them there so they keep sharing the server's resources.
+
+## Risk desk walkthrough
+
+A complete example for a commodity trading company. All functions are mocks with
+made-up data, so nothing needs to be connected. Ask the coding agent the prepared
+questions; no API key is needed:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py
+```
+
+See how the agent solved one of them, including the Python it wrote:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py var_change --code
+```
+
+By default the model's replies are **prepared** and everything else is real: worker
+process, tools, knowledge, scripts and files. This shows how the framework works, not
+how good a model is. To test your model on the same questions, set its key in `.env`
+(see [Configure the model](#configure-the-model)) and run:
+
+```bash
+uv run --group examples python examples/run_risk_questions.py --live
+```
+
+In our last test with DeepSeek's default model, 37 of 38 live answers were correct (each
+question at least 3 times), with a median of 19 seconds. Results vary between runs, so always
+check your own questions with your own model.
+
+### The questions
+
+| ID | Question | What it shows |
+| --- | --- | --- |
+| `daily_summary` | Morning P&L, VaR against limits and breaches for all traders | Loop over many calls, save a CSV |
+| `trader_review` | Review one trader for a quarter | Reuse an approved script |
+| `var_change` | Why did VaR move? | Follow a knowledge file, draft a new script |
+| `hedge_to_limit` | How many lots bring VaR inside the limit? | Repeated what-if calculation |
+| `curve_shape` | Which curves are in contango or backwardation? | Compare term structures |
+| `option_premium` | Premium and delta hedge for an option on a future | Choose the right model inputs and lot size |
+| `stress_test` | P&L if prices move by given amounts | Apply a scenario to all books |
+| `spark_spread` | Margin of a gas power plant | Combine power, gas and FX with units |
+| `clean_feed` | Clean a vendor price feed and get volatility | Data cleaning with pandas |
+| `missing_input` | Price an option without a strike | Ask for input instead of guessing |
+| `explain_var` | What does 95% VaR mean? | Answer from knowledge, without tools |
+
+Every answer is checked against a separate plain Python calculation in
+[`questions.py`](examples/risk_desk/questions.py).
+
+### Watch it work
+
+Every event is added to `artifacts/events.jsonl` as it happens, with no setup. For a
+timeline of each question, start a trace viewer such as Jaeger:
+
+```bash
+docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+```
+
+In a second terminal, run a question with tracing on:
+
+```bash
+QUANT_MCP_TRACE_EXPORTER=otlp OTEL_SERVICE_NAME=risk-desk OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces uv run --extra telemetry --group examples python examples/run_risk_questions.py hedge_to_limit
+```
+
+Open <http://localhost:16686> and choose the service `risk-desk`. See
+[Logging and tracing](#logging-and-tracing) for the details.
+
+### The mock functions
+
+| Category | Functions | In your company |
+| --- | --- | --- |
+| `risk_metrics` | traders, positions, P&L, VaR, VaR limit | Position and risk system |
+| `market_data` | latest date, curves, price history, term structure, volatility, rates, FX, raw vendor feed | Market-data database |
+| `analytics/pricing` | option price and Greeks | Pricing library |
+| `analytics/risk` | what-if VaR, stress P&L, drawdown | Risk library |
+| `analytics/risk_factors` | returns and shocks | Risk library |
+
+### Make it yours
+
+1. **Copy** `examples/risk_desk_server.py`, `desk_knowledge/` and `scripts/` into your project.
+2. **Replace one mock at a time.** Keep the type hints and write the docstring for someone
+   who has never seen the function: units, sign, currency and date format. For example:
+
+   ```python
+   def get_trader_pnl(trader: str, start_date: str, end_date: str) -> list[dict]:
+       """Get a trader's official daily P&L in USD between two inclusive dates.
+
+       Dates are YYYY-MM-DD. Returns rows with date and pnl, oldest first.
+       """
+       frame = your_database.read_pnl(trader, start_date, end_date)
+       return frame[["date", "pnl"]].to_dict("records")
+   ```
+
+   A function that shares a database connection should be a service method registered
+   with `execution="in_process"`; see [In-process function behavior](#in-process-function-behavior).
+   The agent knows only what the docstring says. In our tests it rebuilt VaR by hand, and ran
+   out of steps, until the VaR docstring said that positions may come from another date.
+3. **Assign each function to a category** in the `TOOLS` dictionary.
+4. **Write your rules** in `desk_knowledge/always.md`, and delete the line that says the data is synthetic.
+5. **Replace the questions** in `questions.py` with real ones whose answers you know. Run them
+   with `--live` after every change to functions, knowledge or model.
+6. **Check and connect.** Run the [pre-flight check](#pre-flight-check), then add the server
+   to your MCP client.
+
+To try the example from an MCP client without an API key, start
+`examples/risk_desk_server.py` with the environment variable `RISK_DESK_REPLAY=1` and ask
+a question exactly as written in `questions.py`.
 
 ## Integrate your own library
 
@@ -401,12 +512,14 @@ is shared, so there is no second list of tools to maintain for the agent.
 | Named, typed arguments | Annotate every parameter and the return value. Positional-only parameters, `*args` and `**kwargs` need a wrapper. |
 | Useful docstring | State what it does, when to use it, argument units, sign conventions, defaults, return keys and relevant errors. Both assistants depend on this information. |
 | Serializable values | Return JSON-compatible values or Pydantic models. Convert DataFrames/custom objects in a thin wrapper. |
-| Sync or async | Both are supported. Isolated calls use a fresh process; in-process calls run in the server process. |
+| Sync or async | Both are supported. Isolated direct calls use a fresh process, and a coding task reuses one process for its calls; in-process calls run in the server process. |
 | Explicit data locations | Isolated calls use temporary working directories. Do not rely on the server's current directory for input files. |
 
 Use `app.expose(function, name="tool_alias")` to publish the same alias to MCP and
 the agent. Names must be valid Python identifiers. Duplicate names, built-in MCP
-names, `final_answer`, `write_artifact` and `read_written_artifact` are reserved.
+names, and the agent's helpers (`final_answer`, `write_artifact`,
+`read_written_artifact`, `search_tools`, `describe_tool`, `read_knowledge`,
+`save_script_draft`) are reserved.
 
 The existing [framework example server](examples/framework_server.py) includes
 two CSV-backed tools using the same mock data:
@@ -461,6 +574,159 @@ configure timeouts in its database and network clients. Keep the default
 `execution="isolated"` for functions that need a hard process timeout or stdout
 containment.
 
+## Tool categories and knowledge
+
+The coding agent needs two things from you beyond functions: a way to find the
+right tool, and your domain rules. [`examples/risk_desk_server.py`](examples/risk_desk_server.py)
+shows both, using a made-up commodity desk with synthetic data.
+
+### Categories
+
+```python
+app = MCPFramework(
+    "risk-desk", artifacts_dir="artifacts", knowledge_dir="knowledge",
+    categories={
+        "risk_metrics": "Official trader results: positions, P&L and VaR as reported.",
+        "market_data": "Prices: contract time series and term structures.",
+        "analytics/pricing": "Option pricing and Greeks from inputs you supply.",
+    },
+)
+app.expose(get_trader_pnl, category="risk_metrics", read_only=True)
+```
+
+Use any names; `analytics/pricing` is a subcategory that `analytics` also finds.
+When `categories` is set, a misspelled category is rejected at startup. Write the
+descriptions to separate tools that are easy to confuse, such as reported VaR and
+recalculated VaR. The direct MCP tools are unaffected by categories.
+
+The agent's prompt adapts to the number of tools, so it stays small:
+
+| Registry size | The prompt contains |
+| --- | --- |
+| Small (up to 8,000 characters) | Every tool in full. |
+| Medium (up to 16,000 characters) | Each tool's call signature and the first paragraph of its docstring. |
+| Large | Categories, descriptions and tool counts only. |
+
+The agent looks up the rest with `search_tools(query, category)`, which also returns
+matching knowledge files, and `describe_tool(name)`. Search uses keywords, so put the
+words your users say in the docstring.
+
+### Knowledge
+
+The framework includes starter knowledge in
+[`src/quant_mcp/builtin_knowledge/`](src/quant_mcp/builtin_knowledge/):
+
+| Category | Files |
+| --- | --- |
+| Every task | `always.md` |
+| `risk` | `value_at_risk`, `var_change`, `pnl_and_drawdown`, `risk_factors` |
+| `pricing` | `black_scholes` (with Black-76, Greeks and when not to use them) |
+| `commodities` | `forward_curves`, `oil`, `natural_gas`, `power`, `base_metals`, `precious_metals` |
+
+Add your own in `knowledge_dir`. Each file needs a description that says **when to
+use it**, because that is all the agent sees before opening it:
+
+```markdown
+---
+category: risk
+description: Use when asked for a trader review or summary of one trader.
+---
+1. Take positions, daily P&L and VaR from the risk_metrics tools.
+2. ...
+```
+
+- `name` defaults to the filename and `category` to the folder.
+- A file with the same name as a built-in one **replaces** it. Use this for house definitions.
+- Your `always.md` is **added** to the built-in one. Keep it short: every task pays for it.
+- Edits apply to the next task without a restart. Mistakes are reported at startup, or
+  fail the task with the file's name.
+- `builtin_knowledge=False` turns the starter files off.
+
+The result's `knowledge_used` lists the files the agent opened. It can still ignore
+what it read, so put a rule that must never be broken into a function instead.
+Contract specifications in the starter files are for orientation; take them from your
+reference data when they affect a number.
+
+## pandas and saved scripts
+
+### pandas and numpy
+
+Generated code can import `numpy` and `pandas`. Change the list with
+`MCPFramework(..., agent_imports=("numpy", "pandas", "scipy"))`; each package must be
+installed. DataFrames and numpy values can be passed to your functions and returned in
+the answer: the framework turns rows into JSON and midnight timestamps into
+`YYYY-MM-DD`. Your functions must still return JSON-compatible values.
+
+Allowing pandas also allows its file functions, such as `read_csv`, with the server
+account's permissions. Generated code works on copies of what your functions return.
+
+### Saved scripts
+
+A good analysis can become an approved script, which later tasks call like a function
+instead of writing the same code again. Set the folder first:
+
+```python
+app = MCPFramework("risk-desk", artifacts_dir="artifacts", scripts_dir="scripts")
+```
+
+1. **Draft.** Call `run_coding_task` with `save_script=true`, or ask for a reusable script
+   in the prompt. The agent writes one, and it is saved only if it reproduces the
+   task's result in a clean interpreter. Drafts are ordinary task files under
+   `outputs/scripts/`, and other tasks are not offered them.
+2. **Approve.** Read the code, then approve it on the server. This tests it again and
+   copies it to `scripts_dir`. Commit both files to git.
+
+   ```bash
+   quant-mcp-scripts office_server.py list
+   ```
+
+   ```bash
+   quant-mcp-scripts office_server.py approve var_change_by_desk
+   ```
+
+3. **Reuse.** Every task lists the approved scripts first and points out the closest match
+   to the request. The result's `scripts_used` shows what was called.
+
+Approval is a command rather than an MCP tool, so an AI cannot approve its own work.
+
+You can also write scripts by hand. See
+[`trader_period_review.py`](examples/scripts/risk/trader_period_review.py):
+
+```python
+"""
+category: risk
+description: Review one trader over a period: total P&L, worst day and maximum drawdown.
+use_when: trader review, trader summary
+not_for: desk totals across several traders
+"""
+import pandas as pd
+
+
+def run(trader: str, start_date: str, end_date: str) -> dict:
+    pnl = pd.DataFrame(get_trader_pnl(trader, start_date, end_date))
+    return {"total_pnl": pnl["pnl"].sum()}
+```
+
+Registered functions are available by name. Use `not_for` to prevent a near match from
+being used for the wrong question. Then record its test:
+
+```bash
+quant-mcp-scripts office_server.py record trader_period_review '{"trader": "ALICE", "start_date": "2026-10-01", "end_date": "2026-12-31"}'
+```
+
+Rerun all stored tests after changing your functions, for example in CI:
+
+```bash
+quant-mcp-scripts office_server.py test
+```
+
+A script is **withheld** from the agent when its last test failed, it was edited after
+testing, or one of its tools was removed or changed its arguments. `list` and the
+pre-flight check show why. Choose test arguments whose data no longer changes, such as
+past dates. A change inside a function is only noticed when you run `test`.
+
+The model still decides whether to call a script, so reuse is likely but not guaranteed.
+
 ## Configure the model
 
 The internal agent needs credentials independently of the client assistant. Direct
@@ -487,8 +753,13 @@ for your account; update it to a model available at your endpoint.
 | `DEEPSEEK_THINKING` | `disabled` | `enabled` or `disabled`; applied to model IDs beginning with `deepseek-`. |
 | `SMOLAGENTS_MODEL_TIMEOUT_SECONDS` | `120` | Per-request model timeout, capped by the supplied task timeout. |
 | `SMOLAGENTS_MAX_STEPS` | `12` | Agent action budget. |
-| `SMOLAGENTS_PLANNING_INTERVAL` | `3` | Planning cadence; `0` disables extra planning calls. |
+| `SMOLAGENTS_PLANNING_INTERVAL` | `0` | Extra planning call every N steps; `0` is off. In our DeepSeek test, `3` doubled the time without better answers. |
 | `SMOLAGENTS_MAX_TOOL_CALLS` | `100` | Registered function call budget per task, including failed attempts. |
+
+For a model that these settings cannot describe, such as an internal gateway, pass
+`MCPFramework(..., model_factory="your_module:build")`. The function receives the
+timeout in seconds and returns any smolagents `Model`. It replaces the settings above,
+except the step, planning and tool-call limits.
 
 The framework does not search for `.env`. Call `load_env_file(path)` explicitly or
 set variables in the MCP host. The loader supports simple `KEY=VALUE` lines,
@@ -500,13 +771,29 @@ values take priority. Keep real credentials out of version control.
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | Your exposed functions | Their typed parameters | The function's result, encoded by MCP. Scalar returns are wrapped in a `result` field in structured output. |
-| `run_coding_task` | `prompt`, `timeout_seconds=300` | Task response after completion/failure; default timeout is capped by the server maximum. |
+| `run_coding_task` | `prompt`, `timeout_seconds=300`, `wait_seconds=45`, `save_script=false` | Task response, or `status: "running"` with a `task_id` if it needs longer than `wait_seconds`. |
+| `cancel_task` | `task_id` | Stops a running task and the function it is executing. |
 | `list_tasks` | `limit=20` (1–100) | Recent task IDs, including tasks without completed results. |
-| `get_task_result` | `task_id` | Saved result object, up to 256 KiB inline. |
+| `get_task_result` | `task_id`, `wait_seconds=0` | `status: "running"`, or the saved result object, up to 256 KiB inline. |
 | `list_artifacts` | `task_id`, `offset=0`, `limit=100` (1–500) | File metadata and optional next page offset. |
 | `read_artifact` | `task_id`, `filename`, `offset=0`, `max_bytes=65536`, `encoding="utf-8"` | Content chunk, byte size and `next_offset`. |
 
-A coding-task response has this shape (IDs and paths below are illustrative):
+### Long-running tasks
+
+Many MCP clients give up on a tool call after about a minute, so
+`run_coding_task` waits at most `wait_seconds` and then hands back a task ID:
+
+```json
+{"task_id": "task_...", "status": "running", "elapsed_seconds": 45.0, "summary": "Still running. ..."}
+```
+
+Collect it with `get_task_result(task_id, wait_seconds=30)`, repeating while the
+status is `running`. Use `wait_seconds=0` on `run_coding_task` to return at once.
+If the client cancels the original `run_coding_task` request, the task is stopped,
+because nobody received its ID. Running tasks are held in memory: they stop with
+the server, while finished results stay on disk.
+
+A finished coding-task response has this shape (IDs and paths below are illustrative):
 
 ```json
 {
@@ -518,7 +805,9 @@ A coding-task response has this shape (IDs and paths below are illustrative):
   "summary": "Compared the requested positions",
   "metrics": {"total_value": 700.0},
   "assumptions": [],
-  "artifacts": [{"name": "values.csv", "path": "outputs/values.csv"}]
+  "artifacts": [{"name": "values.csv", "path": "outputs/values.csv"}],
+  "knowledge_used": ["value_at_risk"],
+  "scripts_used": []
 }
 ```
 
@@ -537,6 +826,7 @@ Check **both `status` and `task_type`**:
 | `needs_input` | `success` | The agent needs information; the requested analysis is not completed. |
 | `unsupported` | `failed` | Required capabilities are unavailable. |
 | `failed` | `failed` | Execution, configuration, deadline or agent failure. |
+| `failed` | `cancelled` | Stopped by `cancel_task` or a cancelled request. |
 
 These task types are model decisions constrained by final-answer checks. They are
 not a deterministic classifier. A direct tool error does not automatically start
@@ -764,8 +1054,9 @@ call many functions; failed steps can be repaired. `task_worker_finished` descri
 the process exit, while `request_finished` describes the overall request outcome.
 A worker can exit normally after returning a failed task result.
 
-`request_finished.status` is `success`, `failed`, `timed_out`, `cancelled` or
-`rejected`. A busy server emits `request_rejected`; validation errors finish as
+`request_finished.status` is `success`, `failed`, `timed_out`, `cancelled`,
+`rejected`, or `running` when the request returned before its task finished; the
+later `task_worker_finished` event then closes the task. A busy server emits `request_rejected`; validation errors finish as
 `failed` without starting a function. An overall worker timeout is `timed_out`,
 while an agent that catches its own deadline error may return a failed result.
 
@@ -776,6 +1067,7 @@ while an agent that catches its own deadline error may return a failed result.
 | `events.jsonl` | Global live timeline, including arrival before a task ID exists. |
 | `function_logs/<request_id>.log` | Direct function stdout/stderr and diagnostics. |
 | `<task_id>/events.jsonl` | Task progress from task creation through the parent's final event. |
+| `<task_id>/worker.log` | The task worker's stdout/stderr and diagnostics. |
 | `<task_id>/prompt.txt` | Original coding-task prompt. |
 | `<task_id>/registry.json` | Snapshot of exposed functions. |
 | `<task_id>/agent_instruction.md` | Agent instructions, when initialized. |
@@ -792,9 +1084,7 @@ A downstream client can read a task's progress using the existing `read_artifact
 {"task_id":"task_...","filename":"events.jsonl"}
 ```
 
-Continue at `next_offset` for large files. `run_coding_task` waits for completion;
-it does not immediately return an ID for polling. Operators can obtain running
-IDs from `task_created`, and concurrent clients can use `list_tasks`. Reading a
+Continue at `next_offset` for large files. Reading a
 growing file gives a snapshot, not a streaming subscription. Global logs and
 direct-call diagnostics remain server-side files.
 
@@ -984,11 +1274,11 @@ server recursively over MCP.
 flowchart LR
     Client[MCP client assistant] -->|stdio MCP| Server[Framework server process]
     Server -->|Isolated direct call| Direct[Function process]
-    Server -->|run_coding_task| Agent[CodeAgent in background thread]
+    Server -->|run_coding_task| Agent[CodeAgent in task worker process]
     Agent <-->|Plans and code actions| Model[Configured model endpoint]
     Agent -->|Isolated registered function| Function[Function process]
     Server -->|In-process registered function| Service[Shared app service]
-    Agent -->|In-process registered function| Service
+    Agent -->|In-process registered function, over a private socket| Server
     Direct --> Library[Installed or local domain library]
     Function --> Library
     Service --> Library
@@ -1002,13 +1292,14 @@ that call; an in-process function runs in the server process. Isolated worker
 stdout/stderr go to a file, keeping the MCP stdout stream clean. In-process
 functions must log to stderr rather than print to stdout.
 
-**Agent execution:** the server allocates a task ID/directory and creates a
-CodeAgent in a background thread, using
-registered function wrappers, `write_artifact`, `read_written_artifact`, and
+**Agent execution:** the server allocates a task ID/directory and starts a worker
+process, which creates a CodeAgent using
+registered function wrappers, the artifact, tool-search and knowledge helpers, and
 smolagents' `final_answer`. Generated Python runs in the agent's interpreter.
-Each wrapper dispatches to the callable stored in the shared registry. Isolated
-functions still start a child process; in-process functions use the same service
-instance as direct MCP calls. Results/errors become observations for the agent's
+Isolated functions share one child process for the whole task, which is restarted after
+a timeout or crash; they therefore share module state within a task. Calls to in-process functions go back to
+the server over a private socket and use the same service instance as direct MCP
+calls. If the server dies, the worker and its functions stop themselves. Results/errors become observations for the agent's
 next action. The model can repair code within the configured budgets; this can
 also repeat side effects.
 
@@ -1024,7 +1315,7 @@ library dependencies.
 | --- | --- |
 | Exposed function registry | Server instance; shared by MCP and smolagents. |
 | Agent variables and observations | One coding task, across its code actions. |
-| Isolated function objects and connections | One function process; not retained for the next call. |
+| Isolated function objects and connections | One direct call, or one coding task. |
 | In-process service state, connections and cache | Server process; retained between calls and cleared when it restarts. |
 | Agent conversation across separate MCP tasks | Not shared. Pass required context in the next task's prompt. |
 | Results, reports and diagnostics | Persist on disk until removed by the operator; no automatic retention policy. |
@@ -1043,29 +1334,36 @@ and injected tools, so they are not standalone replay scripts.
 
 | Limit | Default / maximum | Where configured |
 | --- | --- | --- |
-| Active direct calls/coding tasks | 2 per server instance | `MCPFramework(max_concurrent_calls=...)` |
-| Agent task deadline | 300 seconds by default; checked between agent steps and capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
+| Active direct calls | 2 per server instance | `MCPFramework(max_concurrent_calls=...)` |
+| Active coding tasks | 2 per server instance, separate from direct calls | `MCPFramework(max_concurrent_tasks=...)` |
+| Agent task deadline | 300 seconds by default; the worker is killed at the deadline. Capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
 | Individual function timeout | 60 seconds; must not exceed the server maximum | `app.expose(..., timeout_seconds=...)` |
-| Isolated function response size | 1 MiB serialized worker response | Fixed execution-helper limit; in-process results use MCP serialization. |
+| Isolated function response size | 1 MiB for a direct call, 64 MiB inside a coding task | Fixed execution-helper limit; in-process results use MCP serialization, or up to 64 MiB when called from a coding task. |
 | Agent-written artifact size | 1 MiB per file | Fixed artifact-writer limit. |
 | Artifact read chunk | 64 KiB default, 256 KiB maximum | `read_artifact(max_bytes=...)` |
 | Inline saved result | 256 KiB | `get_task_result`; larger files require chunked reads. |
 
-A coding task occupies one admission slot for its duration; its nested calls do
-not acquire additional server slots. Excess work is rejected with
+Coding tasks and direct calls have separate slots, so neither can lock out the
+other. A task's nested calls do not acquire direct-call slots. Excess work is rejected with
 "Server busy", rather than queued. Artifact reads do not use that admission limit.
 Model/action/call budgets are listed in the [configuration guide](#configure-the-model).
 
 Isolated function workers have their own process groups and can be terminated on
-timeout. In-process synchronous calls cannot be forcibly terminated, and an agent
-task deadline is checked between steps; set database and network timeouts. Use
+timeout, as can task workers. In-process synchronous calls cannot be forcibly
+terminated; set database and network timeouts. A coding task stops waiting for one
+at its timeout, but the call keeps running in the server until it returns. Use
 isolated execution for functions that require a hard timeout. Cancellation or
-timeout does not roll back a database write or other external side effect. MCP
-calls wait for completion; there is no durable submit/poll queue.
+timeout does not roll back a database write or other external side effect. Task
+IDs support submit-and-poll, but the queue is not durable across restarts.
 
 ## Deployment boundaries
 
-The default is a local stdio service. The registry and import restrictions describe
+The default is a local stdio service. To run one shared HTTP server instead, pass
+the address to `MCPFramework(..., host="0.0.0.0", port=8000)` and start it with
+`app.run(transport="streamable-http")`; clients connect to `http://<server>:8000/mcp`.
+Anyone who can reach that address can use every tool and read every task.
+
+The registry and import restrictions describe
 offered capabilities; process separation is **not an operating-system sandbox**.
 Function processes inherit the server account's environment and permissions.
 
@@ -1085,6 +1383,11 @@ durable jobs and restart recovery are application/deployment responsibilities.
 src/quant_mcp/          Framework API, workers, agent, telemetry and artifact store
 examples/
   framework_server.py  Application entry point: expose selected pricing functions
+  risk_desk_server.py  Categorised tools and desk knowledge
+  run_risk_questions.py  Ask the prepared risk questions and check the answers
+  risk_desk/           Mock functions, questions and prepared agent code
+  desk_knowledge/      Example house rules
+  scripts/             Example approved script with its stored test
   telemetry_config.py  Optional application-owned OpenTelemetry SDK setup
   pricing/             Separate example library, excluded from the framework package
   tests/               Numerical tests for the pricing example
@@ -1137,3 +1440,21 @@ it has a distinct requirement, such as a machine-consumed instruction file.
 | MCP connection breaks after enabling console telemetry | Direct the exporter to stderr; stdout must contain only MCP messages. |
 | Progress appears incomplete | Check parent completion events and logging warnings. Killed processes can lose pending logs/spans; an unfinished start event is not a heartbeat. |
 | Example tests cannot import SciPy | Include `--group examples`; see the [test commands](#development). |
+
+## To do
+
+- [ ] **Agent-to-agent connection.** Let other agents connect to the coding agent. Today
+  they can only call it as an MCP tool (`run_coding_task`).
+  *To decide:* which agents connect, and whether they need a protocol such as A2A.
+- [ ] **Telemetry for DevOps.** DevOps must at least be able to observe the process.
+  Today progress logs and OpenTelemetry traces exist, but each application has to
+  [turn traces on](#enable-opentelemetry).
+  *Missing:* a connection to the DevOps backend, plus metrics and alerts for failures,
+  timeouts, duration and running tasks.
+- [ ] **Proper timeouts in coding mode.** Today one overall limit (300 seconds by default)
+  stops the task, and the user gets an error even if some results were ready.
+  *Missing:* return partial results, limit each step sensibly, and allow longer limits
+  for large jobs.
+- [ ] **Faster answers to simple questions.** Today a one-number question takes about 5 to
+  13 seconds with DeepSeek, mostly waiting for 2 to 4 model calls.
+  *Missing:* a short path for simple questions, and a target time to test against.
