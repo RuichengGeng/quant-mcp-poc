@@ -16,6 +16,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Request workflow](#what-happens-when-a-user-asks-a-question)
 - [Integrate your own library](#integrate-your-own-library)
 - [Model configuration](#configure-the-model)
+- [Run client-written code](#run-client-written-code)
 - [MCP tools, results and artifacts](#mcp-tools-and-task-results)
 - [Logging and OpenTelemetry](#logging-and-tracing)
 - [Pricing example](#pricing-example)
@@ -495,12 +496,70 @@ set variables in the MCP host. The loader supports simple `KEY=VALUE` lines,
 comments and surrounding quotes; it is not a shell parser. Existing environment
 values take priority. Keep real credentials out of version control.
 
+## Run client-written code
+
+If your MCP client is itself a capable coding agent, it can write the Python that
+composes your functions. The optional `run_code` tool executes that code without an
+internal model or model API key. It is off by default:
+
+```python
+app.enable_code(sandbox="local", max_calls=1000)
+```
+
+> **`local` is for development only and is not a security boundary.** Submitted
+> code runs in a separate process, with a clean environment, but has the server
+> account's file and network access. Do not use it with real data or credentials,
+> or with clients you do not trust. It is currently the only available sandbox.
+
+The included example enables it when `QUANT_MCP_ENABLE_CODE=local` is set. A client
+can then submit a whole program:
+
+```python
+rows = [
+    {"spot": spot, "price": price_option_t("call", spot, 100, 0.25, 0.25, 0.04)}
+    for spot in range(80, 121, 10)
+]
+write_artifact("prices.csv", "\n".join(f"{r['spot']},{r['price']}" for r in rows))
+rows
+```
+
+- Exposed functions are available by tool name. Pass Pydantic models as dictionaries.
+- The result is the final expression, or the variable `result` if that expression
+  is absent or `None`. It must be JSON-compatible, without NaN or infinity.
+- `write_artifact(filename, content, encoding="utf-8")` accepts text or bytes.
+- A failed call raises `ToolError`. Invalid arguments are explained; library errors
+  show only a call ID, as they do for direct calls.
+- Every run starts fresh. After an error, correct and resubmit the whole program.
+
+The response contains `status` (`success`, `failed` or `timed_out`), `result`,
+`error` (with a traceback of the submitted code), `stdout` (printed output,
+including stderr), `stdout_truncated`, `calls`, `artifacts`, `request_id` and
+`task_id`. A code failure is a normal response, not an MCP error.
+
+| Limit | Value |
+| --- | --- |
+| Whole run | `timeout_seconds`, default 60, up to the server maximum |
+| Function calls | `max_calls` per run, including failed attempts |
+| Each function call | The function's own `timeout_seconds` |
+| Submitted code / result / output | 256 KiB / 128 KiB / 64 KiB |
+| Artifacts | 100 files of up to 1 MiB each |
+
+Isolated functions run in **one worker process per run**, started on the first call,
+so a loop does not pay the import cost each time. Calls in one run therefore share
+module state and a temporary working directory. A timeout or crash replaces the
+worker. In-process functions run in the server; a synchronous one that times out
+cannot be stopped and continues in its background thread.
+
+The task directory holds `code.py`, `function_calls.json`, `function_worker.log`,
+`result.json`, `events.jsonl` and `outputs/`.
+
 ## MCP tools and task results
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | Your exposed functions | Their typed parameters | The function's result, encoded by MCP. Scalar returns are wrapped in a `result` field in structured output. |
 | `run_coding_task` | `prompt`, `timeout_seconds=300` | Task response after completion/failure; default timeout is capped by the server maximum. |
+| `run_code` (optional) | `code`, `timeout_seconds=60` | Result of [client-written code](#run-client-written-code). Present only after `app.enable_code(...)`. |
 | `list_tasks` | `limit=20` (1–100) | Recent task IDs, including tasks without completed results. |
 | `get_task_result` | `task_id` | Saved result object, up to 256 KiB inline. |
 | `list_artifacts` | `task_id`, `offset=0`, `limit=100` (1–500) | File metadata and optional next page offset. |
@@ -594,7 +653,7 @@ A propagated, non-recording context can also supply IDs even without local expor
 | Field | Meaning |
 | --- | --- |
 | `request_id` | Framework ID for one MCP tool call, retained across workers. Separate from an OTel trace ID, MCP JSON-RPC ID or chat ID. |
-| `mode` | `direct`, `coding_agent`, `artifact`, or `unknown` for an unregistered tool. |
+| `mode` | `direct`, `coding_agent`, `code`, `artifact`, or `unknown` for an unregistered tool. |
 | `tool` | Incoming MCP tool name; stays `run_coding_task` throughout its agent work. |
 | `task_id` | Coding-task directory ID, allocated before starting the agent. |
 | `trace_id`, `span_id` | Current OpenTelemetry context, captured before the log crosses the logging queue. |

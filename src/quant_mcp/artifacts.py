@@ -89,6 +89,27 @@ class ArtifactStore:
                 "content": content, "size_bytes": size, "offset": offset,
                 "next_offset": end if end < size else None}
 
+    def write_output(self, task_id: str, filename: str, content: str,
+                     encoding: str = "utf-8") -> tuple[str, int]:
+        """Save a report under outputs/; return its task-relative name and size."""
+        relative = Path(filename)
+        if not filename or relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("Use a relative output filename without parent traversal")
+        workspace = self.task_dir(task_id)
+        path = workspace / "outputs" / relative
+        if any(p.is_symlink() for p in (path, *path.parents)):
+            raise ValueError("Artifact symlinks are not supported")
+        if encoding not in {"utf-8", "base64"}:
+            raise ValueError("encoding must be utf-8 or base64")
+        if len(content) > 2 * 1024 * 1024:
+            raise ValueError("Artifact exceeds 1 MiB")
+        data = content.encode("utf-8") if encoding == "utf-8" else base64.b64decode(content, validate=True)
+        if len(data) > 1024 * 1024:
+            raise ValueError("Artifact exceeds 1 MiB")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path.relative_to(workspace).as_posix(), len(data)
+
     def result(self, task_id: str) -> dict:
         page = self.read(task_id, "result.json", max_bytes=262144)
         if page["next_offset"] is not None:

@@ -19,6 +19,7 @@ from mcp.types import ToolAnnotations
 from opentelemetry.trace import SpanKind
 
 from quant_mcp.artifacts import ArtifactStore
+from quant_mcp.code_execution.broker import SANDBOXES, run_code as execute_code
 from quant_mcp.function_process import call_function
 from quant_mcp.agent.registered import run_registered_task
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
@@ -173,6 +174,44 @@ class MCPFramework:
             self._register(function, read_only=function is not run_coding_task,
                            limited=function is run_coding_task,
                            mode="coding_agent" if function is run_coding_task else "artifact")
+
+    def enable_code(self, *, sandbox: str, max_calls: int = 1000) -> None:
+        """Add run_code: execute client-written Python against the exposed functions.
+
+        sandbox="local" uses a separate process with the server account's file
+        and network access. It is for development only, not a security boundary.
+        """
+        if sandbox not in SANDBOXES:
+            raise ValueError(f"sandbox must be one of {sorted(SANDBOXES)}")
+        if max_calls < 1:
+            raise ValueError("max_calls must be positive")
+
+        async def run_code(code: str, timeout_seconds: int = min(60, self.max_timeout_seconds)) -> dict:
+            """Run Python that composes this server's exposed function tools.
+
+            Call them by tool name, e.g. price = my_tool(x=1); do not import them.
+            Use loops, branches and aggregation freely. End with an expression, or
+            set a variable named result, to return a JSON-compatible value. Save
+            reports with write_artifact(filename, content); read them afterwards
+            with read_artifact. Failed calls raise ToolError. Each run starts
+            fresh: no variables persist. If status is not success, read error,
+            correct the code and submit the whole program again.
+            """
+            self._check_timeout(timeout_seconds)
+            trace = current_run.get()
+            if trace is None:
+                raise RuntimeError("Code execution requires an active MCP request context")
+            return await execute_code(
+                code, timeout_seconds, run=trace, functions=list(self._functions),
+                callables=dict(self._function_callables), python_paths=self._python_paths(),
+                max_calls=max_calls,
+            )
+
+        self._register(run_code, limited=True, mode="code")
+        # Not the audit logger: its stderr handler is only attached by run().
+        logging.getLogger(__name__).warning(
+            "run_code is enabled with the 'local' sandbox: submitted code has this "
+            "account's file and network access. Use it for development only.")
 
     def _check_timeout(self, timeout_seconds: int) -> None:
         if not 1 <= timeout_seconds <= self.max_timeout_seconds:

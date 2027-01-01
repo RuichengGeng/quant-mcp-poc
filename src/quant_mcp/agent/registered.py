@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import importlib
 import inspect
 import functools
@@ -230,25 +229,10 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                 encoding: Either utf-8 or base64.
             """
             remaining()
-            relative = Path(filename)
-            if not filename or relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("Use a relative output filename without parent traversal")
-            path = workspace / "outputs" / relative
-            if any(p.is_symlink() for p in (path, *path.parents)):
-                raise ValueError("Artifact symlinks are not supported")
-            if encoding not in {"utf-8", "base64"}:
-                raise ValueError("encoding must be utf-8 or base64")
-            if len(content) > 2 * 1024 * 1024:
-                raise ValueError("Artifact exceeds 1 MiB")
-            data = content.encode("utf-8") if encoding == "utf-8" else base64.b64decode(content, validate=True)
-            if len(data) > 1024 * 1024:
-                raise ValueError("Artifact exceeds 1 MiB")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            name = path.relative_to(workspace).as_posix()
+            name, size = ArtifactStore(artifacts_dir).write_output(task_id, filename, content, encoding)
             outputs[name] = {"name": filename, "path": name}
-            emit_event(trace, "artifact_written", filename=name, size_bytes=len(data))
-            return {"filename": filename, "path": name, "size_bytes": len(data)}
+            emit_event(trace, "artifact_written", filename=name, size_bytes=size)
+            return {"filename": filename, "path": name, "size_bytes": size}
 
         @tool
         def read_written_artifact(filename: str, offset: int = 0,

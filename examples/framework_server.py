@@ -33,5 +33,9 @@ app.manage(csv_provider)
 app.expose(csv_provider.get_quote, read_only=True, execution="in_process")
 app.expose(get_quote_from_csv, read_only=True, name="get_quote_isolated")
 
+# Development only: the local sandbox does not confine submitted code.
+if os.getenv("QUANT_MCP_ENABLE_CODE") == "local":
+    app.enable_code(sandbox="local")
+
 if __name__ == "__main__":
     app.run()
