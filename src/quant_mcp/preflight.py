@@ -163,6 +163,11 @@ def inspect_application(server, attribute, folder, timeout):
 def inspect_imports(request):
     rows = []
     for spec in request["functions"]:
+        if spec["execution"] == "in_process":
+            # No import target: it uses the object already loaded with the application.
+            rows.append(check("function.in_process", "PASS",
+                              f"{spec['name']} is loaded in the server process; function was not called."))
+            continue
         try:
             module, name = spec["target"].split(":", 1)
             function = getattr(importlib.import_module(module), name)

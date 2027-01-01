@@ -116,7 +116,7 @@ an import check.
 | --- | --- |
 | Python and dependencies | Interpreter path/version, POSIX support and installed core package versions. |
 | Application and registration | Entry-point imports, the framework application variable, tool schemas and exposed tool names. |
-| Worker imports | Registered functions import in a fresh Python process with a temporary working directory. Function bodies are not executed. |
+| Worker imports | Isolated functions import in a fresh Python process with a temporary working directory. In-process functions are already loaded with the application. Function bodies are not executed. |
 | Artifact storage | The configured directory can be created and written to; the temporary test file is removed. |
 | Coding-agent settings | smolagents/OpenAI imports, API-key presence, endpoint URL syntax, model settings and valid numeric budgets. Key values are not printed. |
 | Telemetry setup | The application's optional setup hook completes during startup. Exporter/backend delivery is not tested. |

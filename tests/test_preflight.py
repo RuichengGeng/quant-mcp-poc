@@ -1,8 +1,10 @@
+import asyncio
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -114,9 +116,30 @@ def test_preflight_reports_unwritable_artifacts(application):
 
 def test_preflight_bounds_a_server_that_never_speaks_mcp(application):
     application.write_text(application.read_text().replace('    app.run()', '    import time\n    time.sleep(60)'))
-    result, report = run_check(application, '--timeout', '2')
-    assert result.returncode == 1
-    assert next(c for c in report['checks'] if c['name'] == 'mcp.stdio')['status'] == 'FAIL'
+    # Call this stage directly: through the CLI the same short timeout would also
+    # have to cover application inspection, which fails first on a busy machine.
+    from quant_mcp.preflight import protocol_check
+    started = time.monotonic()
+    row = asyncio.run(protocol_check(application, [], application.parent, 1))
+    assert row['name'] == 'mcp.stdio' and row['status'] == 'FAIL'
+    assert 'TimeoutError' in row['message']
+    assert 1 <= time.monotonic() - started < 15
+
+
+def test_preflight_accepts_in_process_service_methods(application):
+    application.write_text(application.read_text().replace('if __name__', '''class Service:
+    def quote(self) -> int:
+        """Return a quote."""
+        (ROOT / "FUNCTION_WAS_CALLED").touch()
+        return 1
+    def close(self): pass
+app.expose(app.manage(Service()).quote, execution="in_process")
+if __name__'''))
+    result, report = run_check(application)
+    assert result.returncode == 0 and report['ok'], report
+    assert next(c for c in report['checks'] if c['name'] == 'function.in_process')['status'] == 'PASS'
+    assert next(c for c in report['checks'] if c['name'] == 'mcp.stdio')['status'] == 'PASS'
+    assert not application.with_name('FUNCTION_WAS_CALLED').exists()
 
 
 def test_preflight_bounds_blocking_imports(application):
