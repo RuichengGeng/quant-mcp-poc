@@ -361,6 +361,24 @@ check your own questions with your own model.
 Every answer is checked against a separate plain Python calculation in
 [`questions.py`](examples/risk_desk/questions.py).
 
+### Watch it work
+
+Every event is added to `artifacts/events.jsonl` as it happens, with no setup. For a
+timeline of each question, start a trace viewer such as Jaeger:
+
+```bash
+docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+```
+
+In a second terminal, run a question with tracing on:
+
+```bash
+QUANT_MCP_TRACE_EXPORTER=otlp OTEL_SERVICE_NAME=risk-desk OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces uv run --extra telemetry --group examples python examples/run_risk_questions.py hedge_to_limit
+```
+
+Open <http://localhost:16686> and choose the service `risk-desk`. See
+[Logging and tracing](#logging-and-tracing) for the details.
+
 ### The mock functions
 
 | Category | Functions | In your company |

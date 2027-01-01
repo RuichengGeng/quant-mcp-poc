@@ -40,6 +40,8 @@ app = MCPFramework(
     categories={category: description for category, (description, _) in TOOLS.items()},
     knowledge_dir=ROOT / "desk_knowledge",
     scripts_dir=ROOT / "scripts",
+    # Optional traces: set QUANT_MCP_TRACE_EXPORTER to otlp or console.
+    telemetry_setup="telemetry_config:configure" if os.getenv("QUANT_MCP_TRACE_EXPORTER") else None,
     # Replays prepared answers, so the example runs without an API key.
     model_factory="risk_desk.replay_model:build" if os.getenv("RISK_DESK_REPLAY") else None,
 )
