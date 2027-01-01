@@ -18,17 +18,28 @@ from pydantic_core import to_jsonable_python
 
 from quant_mcp.agent.model import env_int, build_model
 from quant_mcp.artifacts import ArtifactStore
+from quant_mcp.catalog import Catalog
 from quant_mcp.function_process import call_function
+from quant_mcp.knowledge import load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, new_task_id, timestamp
 from quant_mcp.tracing import operation, set_outcome
 from quant_mcp.agent.model import instrument_model, restore_model
 
 
+HELPER_NAMES = frozenset({"final_answer", "write_artifact", "read_written_artifact",
+                          "search_tools", "describe_tool", "read_knowledge"})
+
 INSTRUCTIONS = """Solve the request by composing the registered functions in Python.
+Work in this order:
+1. Check the knowledge list below. If a file fits the request, print
+   read_knowledge(name) in its own first step and follow it in later steps.
+2. Choose tools from the tool list. Use search_tools(query, category) when the right
+   one is not listed and describe_tool(name) when its arguments or units are unclear.
+3. Call the tools, check the results, then answer.
 Use their documented arguments and units. You may loop, branch, retain variables
 between code actions, aggregate results and format reports. Call functions directly
 by their tool names; do not import office libraries, inspect repositories, or invent
-missing domain algorithms. There are no source-search tools or run_python tool.
+missing domain algorithms.
 Function results are JSON-compatible values. Repair errors using tool observations.
 Use write_artifact to save reports (UTF-8 text or base64 binary); inspect your saved
 reports with read_written_artifact. Only these helpers write/read task output files.
@@ -36,7 +47,8 @@ End with final_answer containing a dictionary:
 {"task_type": "analysis", "summary": "...", "metrics": {}, "assumptions": []}.
 Analysis requires at least one successful registered function call. Compute the
 reported values from the actual results. Artifacts are attached automatically.
-For greetings or conceptual questions use task_type='no_action'. For essential
+For greetings or conceptual questions use task_type='no_action', and base
+explanations of domain concepts on the knowledge files where one fits. For essential
 missing inputs use 'needs_input'; for missing capabilities use 'unsupported'.
 Do not claim these types as completed calculations. Do not repeat side-effecting
 calls blindly after errors. Keep planning brief and proportional to the request.
@@ -76,7 +88,9 @@ def _signature(schema: dict) -> inspect.Signature:
 
 def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                         timeout_seconds: int, *, model=None, trace: RunContext | None = None,
-                        call_server: Callable[[str, dict], Any] | None = None) -> dict:
+                        call_server: Callable[[str, dict], Any] | None = None,
+                        categories: dict[str, str] | None = None,
+                        knowledge_dirs: list[str] | None = None) -> dict:
     """Run CodeAgent over the registry, normally inside a task worker process.
 
     call_server(name, arguments) reaches functions that must stay in the server.
@@ -87,7 +101,8 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
         with operation("agent.run", **{"quant_mcp.request_id": trace.request_id}):
             result = _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds,
                                           model=model, trace=trace,
-                                          call_server=call_server)
+                                          call_server=call_server, categories=categories or {},
+                                          knowledge_dirs=knowledge_dirs or [])
             set_outcome(result["status"])
             return result
     finally:
@@ -96,7 +111,7 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
 
 
 def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, model, trace,
-                         call_server):
+                         call_server, categories, knowledge_dirs):
     # smolagents executes generated code in its own thread. Capture the agent
     # span and run metadata here, then enter a fresh context for each tool call.
     execution_context = copy_context()
@@ -116,11 +131,12 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
     deadline = time.monotonic() + timeout_seconds
     calls: list[dict] = []
     outputs: dict[str, dict] = {}
+    knowledge_used: list[str] = []
     action_count = 0
     agent = None
     active_model = None
     response = {"status": "failed", "task_type": "failed", "summary": "Agent did not complete",
-                "metrics": {}, "assumptions": [], "artifacts": []}
+                "metrics": {}, "assumptions": [], "artifacts": [], "knowledge_used": knowledge_used}
     python_paths = tuple(Path(p).resolve() for p in sys.path)
 
     def remaining() -> float:
@@ -147,6 +163,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
         from smolagents import CodeAgent, Tool, tool
         from smolagents.memory import ActionStep
         from smolagents.monitoring import AgentLogger
+
+        knowledge = load_knowledge(knowledge_dirs)
+        catalog = Catalog(functions, categories, knowledge)
 
         class RegisteredTool(Tool):
             skip_forward_signature_validation = True
@@ -252,7 +271,41 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                 raise ValueError("Only reports written by this task can be read")
             return ArtifactStore(artifacts_dir).read(task_id, name, offset, max_bytes, encoding)
 
-        for helper in (write_artifact, read_written_artifact):
+        @tool
+        def search_tools(query: str = "", category: str = "", limit: int = 15) -> dict:
+            """Find registered tools and knowledge files by keywords and/or category.
+
+            Args:
+                query: Keywords such as "term structure". Empty lists the whole category.
+                category: A category such as analytics, including its subcategories. Empty searches all.
+                limit: Maximum number of tools, between 1 and 50.
+            """
+            return catalog.search(query, category, limit)
+
+        @tool
+        def describe_tool(name: str) -> str:
+            """Return one registered tool's full documentation, units and argument schema.
+
+            Args:
+                name: The tool's name.
+            """
+            return catalog.describe(name)
+
+        @tool
+        def read_knowledge(name: str) -> str:
+            """Return a knowledge file with domain definitions, conventions and procedures.
+
+            Args:
+                name: The file's name from the knowledge list.
+            """
+            content = knowledge.read(name)
+            if name not in knowledge_used:
+                knowledge_used.append(name)
+                emit_event(trace, "knowledge_read", knowledge=name)
+            return content
+
+        helpers = [write_artifact, read_written_artifact, search_tools, describe_tool, read_knowledge]
+        for helper in helpers:
             helper.forward = in_agent_context(helper.forward)
 
         def check_answer(value, memory, agent):
@@ -273,27 +326,39 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                        code_file=f"agent_actions/action_{action_count:03d}.py" if step.code_action else None)
             remaining()
 
+        instructions = "\n\n".join(filter(None, [
+            INSTRUCTIONS, knowledge.always,
+            "# Knowledge files\n" + knowledge.index() if knowledge.topics else "",
+            "# Registered tools\n" + catalog.overview(),
+        ]))
+        # Registered tools go straight to the interpreter, not to the agent's tool
+        # list, because smolagents would print every one in full in its prompts.
+        registry = {spec["name"]: RegisteredTool(spec) for spec in functions}
         active_model = instrument_model(model if model is not None else build_model(timeout_seconds), trace)
         agent = CodeAgent(
-            tools=[*(RegisteredTool(spec) for spec in functions), write_artifact, read_written_artifact],
+            tools=helpers,
             model=active_model,
-            instructions=INSTRUCTIONS, add_base_tools=False,
+            instructions=instructions, add_base_tools=False,
             max_steps=env_int("SMOLAGENTS_MAX_STEPS", 12),
             planning_interval=env_int("SMOLAGENTS_PLANNING_INTERVAL", 3, minimum=0) or None,
-            executor_kwargs={"timeout_seconds": min(timeout_seconds, 120)},
+            executor_kwargs={"timeout_seconds": min(timeout_seconds, 120),
+                             "additional_functions": registry},
             final_answer_checks=[check_answer], return_full_result=True,
             step_callbacks={ActionStep: record_action},
             logger=AgentLogger(console=Console(stderr=True)),
         )
         for key in ("initial_plan", "update_plan_post_messages"):
-            agent.prompt_templates["planning"][key] += "\n\n" + INSTRUCTIONS
+            # These are Jinja templates; quote our text so braces in it stay literal.
+            agent.prompt_templates["planning"][key] += (
+                "\n\n{{ " + json.dumps(instructions, ensure_ascii=False) + " }}")
         (workspace / "agent_instruction.md").write_text(agent.system_prompt + "\n\n" + prompt)
         result = agent.run(prompt)
         if result.state != "success":
             raise RuntimeError(f"smolagents stopped: {result.state}")
         answer = validate_answer(result.output)
         response = {"status": "failed" if answer.task_type == "unsupported" else "success",
-                    **answer.model_dump(mode="json"), "artifacts": list(outputs.values())}
+                    **answer.model_dump(mode="json"), "artifacts": list(outputs.values()),
+                    "knowledge_used": knowledge_used}
     except ImportError as exc:
         response["summary"] = f"Dependency unavailable: {exc}. Install the framework's required dependencies and your function packages."
     except Exception as exc:

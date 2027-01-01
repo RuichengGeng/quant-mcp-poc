@@ -19,8 +19,11 @@ from mcp.types import ToolAnnotations
 from opentelemetry.trace import SpanKind
 
 from quant_mcp.artifacts import ArtifactStore
+from quant_mcp.catalog import GENERAL
 from quant_mcp.function_process import call_function
+from quant_mcp.agent.registered import HELPER_NAMES
 from quant_mcp.bridge import encode_reply
+from quant_mcp.knowledge import BUILTIN_DIR, load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
 from quant_mcp.tasks import CodingTasks
 from quant_mcp.tracing import configure_telemetry, flush_telemetry, operation, set_outcome
@@ -112,9 +115,20 @@ class MCPFramework:
 
     def __init__(self, name: str, *, artifacts_dir: str | Path,
                  max_concurrent_calls: int = 2, max_concurrent_tasks: int = 2,
-                 max_timeout_seconds: int = 300, telemetry_setup: str | None = None, **mcp_options):
+                 max_timeout_seconds: int = 300, telemetry_setup: str | None = None,
+                 categories: dict[str, str] | None = None,
+                 knowledge_dir: str | Path | None = None, builtin_knowledge: bool = True,
+                 **mcp_options):
+        """categories maps the allowed tool categories to descriptions; omit it to
+        allow any. knowledge_dir adds your Markdown files to the built-in ones and
+        replaces those with the same name.
+        """
         if max_concurrent_calls < 1 or max_concurrent_tasks < 1 or max_timeout_seconds < 1:
             raise ValueError("Concurrency and timeout limits must be positive")
+        self.categories = dict(categories) if categories else None
+        self.knowledge_dirs = [str(Path(path).expanduser().resolve()) for path in
+                               ([BUILTIN_DIR] if builtin_knowledge else []) + ([knowledge_dir] if knowledge_dir else [])]
+        load_knowledge(self.knowledge_dirs)  # Report mistakes at startup, not in a task.
         configure_telemetry(telemetry_setup)
         setup_progress_logging()
         self._functions: list[dict] = []
@@ -153,7 +167,8 @@ class MCPFramework:
                 raise RuntimeError("Server busy with other coding tasks; retry later")
             task_id = self.tasks.start(
                 trace, prompt, timeout_seconds, functions=list(self._functions),
-                python_paths=self._python_paths(), call=self._call_server_function)
+                python_paths=self._python_paths(), call=self._call_server_function,
+                catalog={"categories": self.categories or {}, "knowledge_dirs": self.knowledge_dirs})
             try:
                 return await self.tasks.wait(task_id, wait_seconds) or self.tasks.status(task_id)
             except asyncio.CancelledError:
@@ -306,13 +321,15 @@ class MCPFramework:
 
     def expose(self, function: Callable, *, name: str | None = None,
                read_only: bool = False, timeout_seconds: int = 60,
-               execution: str = "isolated") -> Callable:
+               execution: str = "isolated", category: str | None = None) -> Callable:
         """Expose a typed function or service method to MCP and smolagents.
 
         Functions should return JSON-compatible values (or Pydantic models).
         The same callable, name, documentation and schema are used by both MCP
         and CodeAgent. The default isolated mode starts a fresh process per call.
         Use execution="in_process" for functions that should share app resources.
+        category groups tools for the coding agent; "analytics/pricing" is a
+        subcategory of "analytics".
         """
         self._check_timeout(timeout_seconds)
         if execution not in {"isolated", "in_process"}:
@@ -323,8 +340,12 @@ class MCPFramework:
         tool_name = name or function.__name__
         if not tool_name.isidentifier() or keyword.iskeyword(tool_name):
             raise ValueError("Tool name must be a valid Python identifier")
-        if tool_name in {"final_answer", "write_artifact", "read_written_artifact"}:
+        if tool_name in HELPER_NAMES:
             raise ValueError(f"Reserved agent tool name: {tool_name}")
+        if category is None:
+            category = GENERAL
+        elif self.categories is not None and category not in self.categories:
+            raise ValueError(f"Unknown category {category!r}; declared: {', '.join(self.categories)}")
         import_target = None
         if execution == "isolated":
             if (not inspect.isfunction(function) or function.__qualname__ != function.__name__
@@ -389,7 +410,7 @@ class MCPFramework:
         from mcp.server.fastmcp.utilities.func_metadata import func_metadata
         metadata = func_metadata(function)
         self._functions.append({
-            "name": tool_name, "target": import_target,
+            "name": tool_name, "target": import_target, "category": category,
             "description": inspect.getdoc(function) or f"Call {tool_name}.",
             "input_schema": metadata.arg_model.model_json_schema(),
             "timeout_seconds": timeout_seconds,

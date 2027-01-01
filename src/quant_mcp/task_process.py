@@ -21,10 +21,11 @@ async def run_task_process(
     prompt: str, timeout_seconds: int, *, artifacts_dir: Path,
     functions: list[dict], python_paths: tuple[Path, ...] = (),
     call: Callable[[str, dict], Awaitable[bytes]] | None = None,
+    catalog: dict | None = None,
 ) -> dict:
     with operation("task.worker"):
         result = await _run_task_process(prompt, timeout_seconds, artifacts_dir=artifacts_dir,
-                                         functions=functions, python_paths=python_paths, call=call)
+                                         functions=functions, python_paths=python_paths, call=call, catalog=catalog)
         set_outcome((current_run.get().status if current_run.get() else None) or result["status"])
         return result
 
@@ -33,6 +34,7 @@ async def _run_task_process(
     prompt: str, timeout_seconds: int, *, artifacts_dir: Path,
     functions: list[dict], python_paths: tuple[Path, ...] = (),
     call: Callable[[str, dict], Awaitable[bytes]] | None = None,
+    catalog: dict | None = None,
 ) -> dict:
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive")
@@ -57,6 +59,7 @@ async def _run_task_process(
             "timeout_seconds": timeout_seconds,
             "artifacts_dir": str(artifacts_dir),
             "functions": functions,
+            "catalog": catalog or {},
             "run_context": trace.payload(),
             "otel_context": inject_context(),
         }), encoding="utf-8")
@@ -149,6 +152,7 @@ def main() -> None:
             response = run_registered_task(
                 request["prompt"], request["functions"], Path(request["artifacts_dir"]),
                 request["timeout_seconds"], trace=run, call_server=bridge.call,
+                **request["catalog"],
             )
         Path(sys.argv[2]).write_text(json.dumps(response), encoding="utf-8")
     finally:

@@ -15,6 +15,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Pre-flight check](#pre-flight-check)
 - [Request workflow](#what-happens-when-a-user-asks-a-question)
 - [Integrate your own library](#integrate-your-own-library)
+- [Tool categories and knowledge](#tool-categories-and-knowledge)
 - [Model configuration](#configure-the-model)
 - [MCP tools, results and artifacts](#mcp-tools-and-task-results)
 - [Logging and OpenTelemetry](#logging-and-tracing)
@@ -300,8 +301,8 @@ By default, it starts a fresh child process. Functions registered with
 `execution="in_process"` run in the server process and can share app resources.
 Direct calls make **no internal model call**.
 
-For a coding task, CodeAgent receives the exposed function names, schemas and
-docstrings. It writes and executes Python, inspects observations, and can repair
+For a coding task, CodeAgent receives the [knowledge list and categorised
+tools](#tool-categories-and-knowledge). It writes and executes Python, inspects observations, and can repair
 errors. Variables persist between its code actions within that task. It calls
 function wrappers directly—there is no MCP round trip back to its own server—and
 can save reports with artifact helpers. It does not browse repositories or import
@@ -406,7 +407,8 @@ is shared, so there is no second list of tools to maintain for the agent.
 
 Use `app.expose(function, name="tool_alias")` to publish the same alias to MCP and
 the agent. Names must be valid Python identifiers. Duplicate names, built-in MCP
-names, `final_answer`, `write_artifact` and `read_written_artifact` are reserved.
+names, and the agent's helpers (`final_answer`, `write_artifact`,
+`read_written_artifact`, `search_tools`, `describe_tool`, `read_knowledge`) are reserved.
 
 The existing [framework example server](examples/framework_server.py) includes
 two CSV-backed tools using the same mock data:
@@ -460,6 +462,79 @@ the MCP event loop. A running Python function cannot be forcibly terminated, so
 configure timeouts in its database and network clients. Keep the default
 `execution="isolated"` for functions that need a hard process timeout or stdout
 containment.
+
+## Tool categories and knowledge
+
+The coding agent needs two things from you beyond functions: a way to find the
+right tool, and your domain rules. [`examples/risk_desk_server.py`](examples/risk_desk_server.py)
+shows both, using a made-up commodity desk with synthetic data.
+
+### Categories
+
+```python
+app = MCPFramework(
+    "risk-desk", artifacts_dir="artifacts", knowledge_dir="knowledge",
+    categories={
+        "risk_metrics": "Official trader results: positions, P&L and VaR as reported.",
+        "market_data": "Prices: contract time series and term structures.",
+        "analytics/pricing": "Option pricing and Greeks from inputs you supply.",
+    },
+)
+app.expose(get_trader_pnl, category="risk_metrics", read_only=True)
+```
+
+Use any names; `analytics/pricing` is a subcategory that `analytics` also finds.
+When `categories` is set, a misspelled category is rejected at startup. Write the
+descriptions to separate tools that are easy to confuse, such as reported VaR and
+recalculated VaR. The direct MCP tools are unaffected by categories.
+
+The agent's prompt adapts to the number of tools, so it stays small:
+
+| Registry size | The prompt contains |
+| --- | --- |
+| Small (up to 8,000 characters) | Every tool in full. |
+| Medium (up to 16,000 characters) | Each tool's call signature and the first paragraph of its docstring. |
+| Large | Categories, descriptions and tool counts only. |
+
+The agent looks up the rest with `search_tools(query, category)`, which also returns
+matching knowledge files, and `describe_tool(name)`. Search uses keywords, so put the
+words your users say in the docstring.
+
+### Knowledge
+
+The framework includes starter knowledge in
+[`src/quant_mcp/builtin_knowledge/`](src/quant_mcp/builtin_knowledge/):
+
+| Category | Files |
+| --- | --- |
+| Every task | `always.md` |
+| `risk` | `value_at_risk`, `var_change`, `pnl_and_drawdown`, `risk_factors` |
+| `pricing` | `black_scholes` (with Black-76, Greeks and when not to use them) |
+| `commodities` | `forward_curves`, `oil`, `natural_gas`, `power`, `base_metals`, `precious_metals` |
+
+Add your own in `knowledge_dir`. Each file needs a description that says **when to
+use it**, because that is all the agent sees before opening it:
+
+```markdown
+---
+category: risk
+description: Use when asked for a trader review or summary of one trader.
+---
+1. Take positions, daily P&L and VaR from the risk_metrics tools.
+2. ...
+```
+
+- `name` defaults to the filename and `category` to the folder.
+- A file with the same name as a built-in one **replaces** it. Use this for house definitions.
+- Your `always.md` is **added** to the built-in one. Keep it short: every task pays for it.
+- Edits apply to the next task without a restart. Mistakes are reported at startup, or
+  fail the task with the file's name.
+- `builtin_knowledge=False` turns the starter files off.
+
+The result's `knowledge_used` lists the files the agent opened. It can still ignore
+what it read, so put a rule that must never be broken into a function instead.
+Contract specifications in the starter files are for orientation; take them from your
+reference data when they affect a number.
 
 ## Configure the model
 
@@ -534,7 +609,8 @@ A finished coding-task response has this shape (IDs and paths below are illustra
   "summary": "Compared the requested positions",
   "metrics": {"total_value": 700.0},
   "assumptions": [],
-  "artifacts": [{"name": "values.csv", "path": "outputs/values.csv"}]
+  "artifacts": [{"name": "values.csv", "path": "outputs/values.csv"}],
+  "knowledge_used": ["value_at_risk"]
 }
 ```
 
@@ -1021,7 +1097,7 @@ functions must log to stderr rather than print to stdout.
 
 **Agent execution:** the server allocates a task ID/directory and starts a worker
 process, which creates a CodeAgent using
-registered function wrappers, `write_artifact`, `read_written_artifact`, and
+registered function wrappers, the artifact, tool-search and knowledge helpers, and
 smolagents' `final_answer`. Generated Python runs in the agent's interpreter.
 Isolated functions start a child process; calls to in-process functions go back to
 the server over a private socket and use the same service instance as direct MCP
@@ -1109,6 +1185,9 @@ durable jobs and restart recovery are application/deployment responsibilities.
 src/quant_mcp/          Framework API, workers, agent, telemetry and artifact store
 examples/
   framework_server.py  Application entry point: expose selected pricing functions
+  risk_desk_server.py  Categorised tools and desk knowledge
+  risk_desk/           Synthetic market data, trader metrics and risk analytics
+  desk_knowledge/      Example house rules
   telemetry_config.py  Optional application-owned OpenTelemetry SDK setup
   pricing/             Separate example library, excluded from the framework package
   tests/               Numerical tests for the pricing example

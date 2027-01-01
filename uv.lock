@@ -1488,7 +1488,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'telemetry'", specifier = ">=1.30,<2" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pyyaml", marker = "extra == 'testing'", specifier = ">=6.0" },
-    { name = "smolagents", extras = ["openai"], specifier = ">=1.26,<2" },
+    { name = "smolagents", extras = ["openai"], specifier = ">=1.26,<1.27" },
 ]
 provides-extras = ["telemetry", "testing"]
 

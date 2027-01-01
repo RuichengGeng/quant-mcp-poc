@@ -32,7 +32,7 @@ class CodingTasks:
 
     def start(self, request: RunContext, prompt: str, timeout_seconds: int, *,
               functions: list[dict], python_paths: tuple[Path, ...],
-              call: Callable[[str, dict], Awaitable[bytes]]) -> str:
+              call: Callable[[str, dict], Awaitable[bytes]], catalog: dict) -> str:
         task_id = request.task_id = new_task_id()
         # The job keeps its own context: the request may finish long before it.
         trace = replace(request)
@@ -42,7 +42,7 @@ class CodingTasks:
             try:
                 return await run_task_process(
                     prompt, timeout_seconds, artifacts_dir=self.root, functions=functions,
-                    python_paths=python_paths, call=call)
+                    python_paths=python_paths, call=call, catalog=catalog)
             except asyncio.CancelledError:
                 trace.status = "cancelled"
                 return task_failure("Task cancelled by the caller.", trace)

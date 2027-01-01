@@ -1,0 +1,14 @@
+# Rules for every quant and risk task
+
+- Source data is read-only. Clean and reshape copies, and say what you changed or dropped.
+- Never invent prices, positions, volatilities, rates, correlations or contract terms. If an
+  essential input is missing and no tool supplies it, answer with task_type 'needs_input'.
+- Officially reported numbers (P&L, VaR, limits) come from the reporting tools. Recalculate
+  only for what-if questions or checks, and label the result as recalculated, not official.
+- State the valuation date, currency, unit, confidence level and horizon next to each number
+  they apply to.
+- Check each tool's sign and unit convention in its description before combining results.
+  Never add numbers in different currencies or units (USD/bbl with USD/MMBtu, lots with MWh).
+- VaR, volatility and drawdown do not add up across positions or traders. P&L does, in one currency.
+- Report unmatched, missing, stale or excluded items with their count. Do not drop them silently.
+- Before answering, test the size and sign of the result with a simple independent estimate.
