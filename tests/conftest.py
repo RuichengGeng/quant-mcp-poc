@@ -1,4 +1,5 @@
 import os
+import subprocess
 
 import pytest
 
@@ -15,6 +16,22 @@ def isolated_model_and_telemetry_environment(monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(prefixes):
             os.environ.pop(key, None)
+
+
+@pytest.fixture(scope="session")
+def docker():
+    """Require a usable daemon and the default image; CI can forbid skipping."""
+    from quant_mcp.code_execution.sandbox import DockerSandbox
+    try:
+        ready = subprocess.run(["docker", "image", "inspect", DockerSandbox().image],
+                               capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ready = False
+    if not ready:
+        reason = f"Docker with {DockerSandbox().image} is unavailable"
+        if os.getenv("QUANT_MCP_REQUIRE_DOCKER"):
+            pytest.fail(reason)
+        pytest.skip(reason)
 
 
 @pytest.fixture

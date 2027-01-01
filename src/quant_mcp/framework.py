@@ -19,7 +19,8 @@ from mcp.types import ToolAnnotations
 from opentelemetry.trace import SpanKind
 
 from quant_mcp.artifacts import ArtifactStore
-from quant_mcp.code_execution.broker import SANDBOXES, run_code as execute_code
+from quant_mcp.code_execution.broker import run_code as execute_code
+from quant_mcp.code_execution.sandbox import DockerSandbox, LocalSandbox, resolve_sandbox
 from quant_mcp.function_process import call_function
 from quant_mcp.agent.registered import run_registered_task
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
@@ -125,6 +126,7 @@ class MCPFramework:
         self.max_concurrent_calls = max_concurrent_calls
         self.telemetry_setup = telemetry_setup
         self._active = 0
+        self.code_sandbox: LocalSandbox | DockerSandbox | None = None
         self._names: set[str] = set()
         self._modes: dict[str, str] = {}
         self.mcp = _TracedMCP(name, self.artifacts.root, self._modes, telemetry_setup, **mcp_options)
@@ -175,14 +177,14 @@ class MCPFramework:
                            limited=function is run_coding_task,
                            mode="coding_agent" if function is run_coding_task else "artifact")
 
-    def enable_code(self, *, sandbox: str, max_calls: int = 1000) -> None:
+    def enable_code(self, *, sandbox: str | DockerSandbox, max_calls: int = 1000) -> None:
         """Add run_code: execute client-written Python against the exposed functions.
 
-        sandbox="local" uses a separate process with the server account's file
-        and network access. It is for development only, not a security boundary.
+        sandbox="docker" (or a configured DockerSandbox) uses a disposable
+        container with no network or host files. sandbox="local" uses a process
+        with the server account's file and network access: development only.
         """
-        if sandbox not in SANDBOXES:
-            raise ValueError(f"sandbox must be one of {sorted(SANDBOXES)}")
+        code_sandbox = resolve_sandbox(sandbox)
         if max_calls < 1:
             raise ValueError("max_calls must be positive")
 
@@ -204,14 +206,16 @@ class MCPFramework:
             return await execute_code(
                 code, timeout_seconds, run=trace, functions=list(self._functions),
                 callables=dict(self._function_callables), python_paths=self._python_paths(),
-                max_calls=max_calls,
+                max_calls=max_calls, sandbox=code_sandbox,
             )
 
         self._register(run_code, limited=True, mode="code")
-        # Not the audit logger: its stderr handler is only attached by run().
-        logging.getLogger(__name__).warning(
-            "run_code is enabled with the 'local' sandbox: submitted code has this "
-            "account's file and network access. Use it for development only.")
+        self.code_sandbox = code_sandbox
+        if isinstance(code_sandbox, LocalSandbox):
+            # Not the audit logger: its stderr handler is only attached by run().
+            logging.getLogger(__name__).warning(
+                "run_code is enabled with the 'local' sandbox: submitted code has this "
+                "account's file and network access. Use it for development only.")
 
     def _check_timeout(self, timeout_seconds: int) -> None:
         if not 1 <= timeout_seconds <= self.max_timeout_seconds:

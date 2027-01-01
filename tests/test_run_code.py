@@ -63,13 +63,15 @@ def descendant(filename: str) -> str:
     sys.modules.pop("code_fixture", None)
 
 
-@pytest.fixture
-def app(tmp_path, library):
+@pytest.fixture(params=["local", "docker"])
+def app(tmp_path, library, request):
+    if request.param == "docker":
+        request.getfixturevalue("docker")
     app = MCPFramework("code", artifacts_dir=tmp_path / "artifacts")
     for name in ("add", "value", "worker_pid", "fail", "crash", "descendant"):
         app.expose(getattr(library, name))
     app.expose(library.stall, timeout_seconds=1)
-    app.enable_code(sandbox="local", max_calls=20)
+    app.enable_code(sandbox=request.param, max_calls=20)
     return app
 
 
@@ -236,7 +238,7 @@ def test_deadline_stops_code_worker_and_descendants(app, library, tmp_path):
     result = run(app, f"descendant({str(marker)!r})", timeout_seconds=3)
     assert result["status"] == "timed_out" and result["calls"]["failed"] == 1
     assert Path(f"{marker}.ready").exists()
-    assert time.monotonic() - started < 12
+    assert time.monotonic() - started < 15
     time.sleep(3.5)
     assert not marker.exists()
 
@@ -277,7 +279,7 @@ def test_run_code_is_opt_in_and_validates_settings(tmp_path):
     app = MCPFramework("off", artifacts_dir=tmp_path / "artifacts")
     assert "run_code" not in {t.name for t in asyncio.run(app.mcp.list_tools())}
     with pytest.raises(ValueError, match="sandbox"):
-        app.enable_code(sandbox="docker")
+        app.enable_code(sandbox="podman")
     with pytest.raises(ValueError, match="max_calls"):
         app.enable_code(sandbox="local", max_calls=0)
     app.enable_code(sandbox="local")
@@ -293,3 +295,17 @@ def test_spans_connect_the_run_to_its_calls(app, otel_spans):
     spans = {span.name: span for span in otel_spans.get_finished_spans()}
     assert spans["function.call"].parent.span_id == spans["code.run"].context.span_id
     assert spans["code.run"].parent.span_id == spans["mcp.tool.call"].context.span_id
+
+
+@pytest.mark.parametrize("options", [{"image": ""}, {"image": "--privileged"}, {"memory_mb": 1}, {"cpus": 0}])
+def test_docker_settings_are_validated(options):
+    from quant_mcp.code_execution.sandbox import DockerSandbox
+    with pytest.raises(ValueError):
+        DockerSandbox(**options)
+
+
+def test_missing_docker_command_is_a_failed_run(tmp_path, monkeypatch):
+    app = MCPFramework("no-docker", artifacts_dir=tmp_path / "artifacts")
+    app.enable_code(sandbox="docker")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert "could not start" in run(app, "1")["error"]

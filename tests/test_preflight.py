@@ -157,3 +157,26 @@ def test_preflight_catches_imports_that_depend_on_server_working_directory(appli
     assert result.returncode == 1
     assert next(c for c in report['checks'] if c['name'] == 'application')['status'] == 'PASS'
     assert next(c for c in report['checks'] if c['name'] == 'function.import')['status'] == 'FAIL'
+
+
+def with_code(application, setting):
+    application.write_text(application.read_text().replace(
+        'if __name__', f'from quant_mcp.code_execution.sandbox import DockerSandbox\napp.enable_code(sandbox={setting})\nif __name__'))
+    result, report = run_check(application)
+    return result, next(c for c in report['checks'] if c['name'] == 'code.sandbox')
+
+
+def test_preflight_warns_about_the_local_sandbox(application):
+    result, row = with_code(application, '"local"')
+    assert result.returncode == 0 and row['status'] == 'WARN'
+
+
+def test_preflight_runs_a_program_in_docker(application, docker):
+    result, row = with_code(application, '"docker"')
+    assert result.returncode == 0 and row['status'] == 'PASS'
+
+
+def test_preflight_fails_when_docker_cannot_start(application):
+    result, row = with_code(application, 'DockerSandbox(image="quant-mcp-missing-image:none")')
+    assert result.returncode == 1 and row['status'] == 'FAIL'
+    assert 'docker pull quant-mcp-missing-image:none' in row['fix']

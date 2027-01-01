@@ -115,6 +115,22 @@ def agent_checks():
     return rows
 
 
+def sandbox_check(sandbox, timeout):
+    from quant_mcp.code_execution.sandbox import LocalSandbox, probe
+    local = isinstance(sandbox, LocalSandbox)
+    try:
+        asyncio.run(probe(sandbox, timeout))
+    except Exception as exc:
+        traceback.print_exc()
+        return check("code.sandbox", "FAIL", f"run_code sandbox did not start ({type(exc).__name__}).",
+                     "Inspect inspection.log." if local else
+                     f"Start Docker, check this account can use it, and run: docker pull {sandbox.image}")
+    if local:
+        return check("code.sandbox", "WARN", "run_code uses the local sandbox, which does not confine submitted code.",
+                     "Use app.enable_code(sandbox=\"docker\") outside development.")
+    return check("code.sandbox", "PASS", f"A test program ran in a Docker container from {sandbox.image}.")
+
+
 def inspect_application(server, attribute, folder, timeout):
     rows, expected = [], []
     try:
@@ -151,6 +167,8 @@ def inspect_application(server, attribute, folder, timeout):
         error = spawn_stage(["_imports", str(request), str(output)], folder, "imports", timeout,
                             env=env, cwd=folder)
         rows.extend([error] if error else json.loads(output.read_text()))
+        if app.code_sandbox is not None:
+            rows.append(sandbox_check(app.code_sandbox, timeout / 2))
         rows.extend(agent_checks())
         rows.append(check("telemetry", "PASS", "Application telemetry setup completed; backend delivery was not tested."
                           if app.mcp.telemetry_setup else "No telemetry setup hook requested; progress logs work without an SDK."))

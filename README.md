@@ -119,6 +119,7 @@ an import check.
 | Worker imports | Isolated functions import in a fresh Python process with a temporary working directory. In-process functions are already loaded with the application. Function bodies are not executed. |
 | Artifact storage | The configured directory can be created and written to; the temporary test file is removed. |
 | Coding-agent settings | smolagents/OpenAI imports, API-key presence, endpoint URL syntax, model settings and valid numeric budgets. Key values are not printed. |
+| Code sandbox | If `run_code` is enabled, a trivial program runs in the configured sandbox. The local sandbox produces a warning. |
 | Telemetry setup | The application's optional setup hook completes during startup. Exporter/backend delivery is not tested. |
 | MCP stdio | The real entry point starts, completes the handshake and advertises the expected tools. Non-JSON stdout is a failure. |
 
@@ -503,16 +504,49 @@ composes your functions. The optional `run_code` tool executes that code without
 internal model or model API key. It is off by default:
 
 ```python
-app.enable_code(sandbox="local", max_calls=1000)
+app.enable_code(sandbox="docker", max_calls=1000)
 ```
 
-> **`local` is for development only and is not a security boundary.** Submitted
-> code runs in a separate process, with a clean environment, but has the server
-> account's file and network access. Do not use it with real data or credentials,
-> or with clients you do not trust. It is currently the only available sandbox.
+| Sandbox | Use | What submitted code can reach |
+| --- | --- | --- |
+| `"docker"` | Default choice | Your exposed functions, and a disposable container. |
+| `"local"` | Development only; **not a security boundary** | Everything the server account can: files, network, installed packages. |
 
-The included example enables it when `QUANT_MCP_ENABLE_CODE=local` is set. A client
-can then submit a whole program:
+For Docker, install it on the server, let the server account use it, and pull the
+image once. The server never pulls images itself:
+
+```bash
+docker pull python:3.13-slim
+```
+
+Each run gets a new container with no network, no host files or environment, a
+read-only filesystem apart from 64 MiB in `/tmp`, an unprivileged user, no
+capabilities, and process, memory and CPU limits. It is removed afterwards; if the
+server is killed, the container still ends 30 seconds after the run's timeout.
+Startup adds roughly a quarter of a second on Linux. Adjust it with:
+
+```python
+from quant_mcp.code_execution.sandbox import DockerSandbox
+
+app.enable_code(sandbox=DockerSandbox(image="my-analysis:1", memory_mb=1024, cpus=2))
+```
+
+The image needs `python` and `timeout` on its `PATH`. Packages installed in it,
+such as NumPy, are importable by submitted code. Do not put credentials or your
+office library in it.
+
+What the container does **not** protect:
+
+- Submitted code can call every exposed function with any valid arguments, and your
+  functions run outside the container with the server's permissions. Expose only
+  functions you would let the client call directly.
+- Containers share the host's kernel. For hostile users, add a stronger layer such
+  as a dedicated virtual machine.
+- `run_coding_task` does not use this sandbox; its generated code still runs in the
+  server process.
+
+The included example enables the tool when `QUANT_MCP_ENABLE_CODE` is `docker` or
+`local`. A client can then submit a whole program:
 
 ```python
 rows = [
@@ -1161,6 +1195,9 @@ uv run --extra telemetry pytest tests
 
 # Framework and example tests
 uv run --extra telemetry --group examples pytest
+
+# Fail instead of skipping when Docker or its image is unavailable
+QUANT_MCP_REQUIRE_DOCKER=1 uv run --group examples pytest
 
 # Numerical checks for the example only
 uv run --group examples pytest examples/tests

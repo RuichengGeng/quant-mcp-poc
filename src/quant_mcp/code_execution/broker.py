@@ -10,8 +10,8 @@ import asyncio
 import functools
 import inspect
 import json
+import logging
 import os
-import signal
 import sys
 import tempfile
 import time
@@ -26,15 +26,20 @@ from pydantic import ValidationError
 from pydantic_core import to_jsonable_python
 
 from quant_mcp.artifacts import ArtifactStore
+from quant_mcp.code_execution.sandbox import (
+    MAX_MESSAGE_BYTES, DockerSandbox, LocalSandbox, SandboxUnavailable, kill_group,
+)
 from quant_mcp.progress import RunContext, emit_event, new_task_id, timestamp
 from quant_mcp.tracing import inject_context, operation, set_outcome
 
-SANDBOXES = {"local"}
 MAX_CODE_BYTES = 256 * 1024
-MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 128 * 1024
 MAX_ARTIFACTS = 100
+EXITED = "The code's process exited before finishing; it may have exceeded its memory limit"
+
+
+logger = logging.getLogger(__name__)
 
 
 class CallRefused(Exception):
@@ -48,16 +53,6 @@ class SandboxFailure(Exception):
 def _text(value: Any) -> str:
     """Bound untrusted text and make it encodable for the MCP response."""
     return str(value)[:MAX_OUTPUT_BYTES].encode("utf-8", errors="replace").decode("utf-8")
-
-
-async def _kill(process: asyncio.subprocess.Process) -> None:
-    # Shielded: MCP cancellation would otherwise interrupt the cleanup itself.
-    with anyio.CancelScope(shield=True):
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await process.wait()
 
 
 class FunctionWorker:
@@ -119,7 +114,7 @@ class FunctionWorker:
     async def stop(self) -> None:
         if self.process is not None:
             process, self.process = self.process, None
-            await _kill(process)
+            await kill_group(process)
             self.directory.cleanup()
 
 
@@ -137,6 +132,7 @@ class CodeRun:
         self.worker = FunctionWorker(run, python_paths, self.workspace / "function_worker.log")
         self.calls: list[dict] = []
         self.outputs: dict[str, dict] = {}
+        self.collector: asyncio.Task | None = None
         self.output = bytearray()
         self.output_truncated = False
 
@@ -237,13 +233,15 @@ class CodeRun:
             except ValueError:
                 raise SandboxFailure("The code sent a message larger than 8 MiB") from None
             if not line:
-                raise SandboxFailure("The code's process exited before finishing")
+                raise SandboxFailure(EXITED)
             try:
                 message = json.loads(line)
                 kind = message["type"]
             except (ValueError, KeyError, TypeError, RecursionError):
                 raise SandboxFailure("The code corrupted its connection to the server") from None
             if kind == "done":
+                # Output has its own pipe; the runner exits now, so let it finish.
+                await asyncio.wait([self.collector], timeout=1)
                 if message.get("ok") is not True:
                     raise SandboxFailure(_text(message.get("error")))
                 try:
@@ -264,35 +262,29 @@ class CodeRun:
             process.stdin.write(json.dumps(reply).encode() + b"\n")
             await process.stdin.drain()
 
-    async def execute(self, code: str) -> Any:
-        with tempfile.TemporaryDirectory(prefix="mcp-code-") as directory:
-            # Local development mode: a separate process, NOT a security boundary.
-            # Isolated mode ignores PYTHONPATH; the environment carries no secrets.
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, "-I", "-u", str(Path(__file__).with_name("runner.py")),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env={"PATH": os.defpath, "LANG": "C.UTF-8", "HOME": directory}, cwd=directory,
-                start_new_session=True, limit=MAX_MESSAGE_BYTES,
-            )
-            collector = asyncio.create_task(self._collect_output(process.stderr))
-            try:
-                process.stdin.write(json.dumps({"code": code, "functions": list(self.specs)}).encode() + b"\n")
-                value = await self._serve(process)
-                await self.worker.close()
-                return value
-            except ConnectionError:
-                raise SandboxFailure("The code's process exited before finishing") from None
-            finally:
-                await _kill(process)
-                await self.worker.stop()
+    async def execute(self, code: str, sandbox: LocalSandbox | DockerSandbox, timeout_seconds: int) -> Any:
+        try:
+            async with sandbox.launch(timeout_seconds) as process:
+                self.collector = asyncio.create_task(self._collect_output(process.stderr))
+                try:
+                    process.stdin.write(json.dumps({"code": code, "functions": list(self.specs)}).encode() + b"\n")
+                    value = await self._serve(process)
+                except ConnectionError:
+                    raise SandboxFailure(EXITED) from None
+            await self.worker.close()
+            return value
+        finally:
+            await self.worker.stop()
+            if self.collector is not None:
                 with anyio.CancelScope(shield=True):
                     # A descendant that escaped the process group may hold the pipe open.
-                    await asyncio.wait([collector], timeout=1)
-                collector.cancel()
+                    await asyncio.wait([self.collector], timeout=1)
+                self.collector.cancel()
 
 
 async def run_code(code: str, timeout_seconds: int, *, run: RunContext, functions: list[dict],
-                   callables: dict[str, Callable], python_paths: tuple[Path, ...], max_calls: int) -> dict:
+                   callables: dict[str, Callable], python_paths: tuple[Path, ...], max_calls: int,
+                   sandbox: LocalSandbox | DockerSandbox) -> dict:
     if not code.strip():
         raise ValueError("code must not be empty")
     try:
@@ -312,10 +304,14 @@ async def run_code(code: str, timeout_seconds: int, *, run: RunContext, function
         with operation("code.run"):
             try:
                 async with asyncio.timeout(timeout_seconds):
-                    value = await state.execute(code)
+                    value = await state.execute(code, sandbox, timeout_seconds)
                 status, error = "success", None
             except TimeoutError:
                 status, error = "timed_out", f"Run timed out after {timeout_seconds} seconds"
+            except SandboxUnavailable as exc:
+                # Docker's own message can describe the host; keep it on the server.
+                logger.warning("Sandbox unavailable for %s: %s", run.request_id, exc)
+                error = "The sandbox could not start; the server operator should run the pre-flight check"
             except SandboxFailure as exc:
                 error = str(exc)
             except asyncio.CancelledError:
