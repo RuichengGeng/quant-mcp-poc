@@ -134,3 +134,10 @@ def test_preflight_catches_imports_that_depend_on_server_working_directory(appli
     assert result.returncode == 1
     assert next(c for c in report['checks'] if c['name'] == 'application')['status'] == 'PASS'
     assert next(c for c in report['checks'] if c['name'] == 'function.import')['status'] == 'FAIL'
+
+
+def test_in_process_functions_need_no_worker_import():
+    from quant_mcp.preflight import inspect_imports
+
+    rows = inspect_imports({"functions": [{"name": "get_quote", "target": None}]})
+    assert [row["status"] for row in rows] == ["PASS"]

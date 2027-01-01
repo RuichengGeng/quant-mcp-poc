@@ -163,6 +163,9 @@ def inspect_application(server, attribute, folder, timeout):
 def inspect_imports(request):
     rows = []
     for spec in request["functions"]:
+        if spec["target"] is None:
+            rows.append(check("function.import", "PASS", f"{spec['name']} runs in the server process; no worker import needed."))
+            continue
         try:
             module, name = spec["target"].split(":", 1)
             function = getattr(importlib.import_module(module), name)

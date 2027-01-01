@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib
 import inspect
 import functools
 from contextvars import copy_context
@@ -12,7 +11,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
@@ -64,30 +63,31 @@ def _input_type(schema: dict, definitions: dict) -> str | list[str]:
     return schema.get("type", "any")
 
 
+def _signature(schema: dict) -> inspect.Signature:
+    """Rebuild call binding from the schema, without importing domain modules."""
+    required = schema.get("required", [])
+    fields = sorted(schema["properties"], key=lambda name: name not in required)
+    return inspect.Signature([
+        inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          default=inspect.Parameter.empty if name in required else None)
+        for name in fields
+    ])
+
+
 def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
                         timeout_seconds: int, *, model=None, trace: RunContext | None = None,
-                        function_callables: dict[str, Any] | None = None,
-                        event_loop=None) -> dict:
-    """Run CodeAgent with registered callables, normally in the server process.
+                        call_server: Callable[[str, dict], Any] | None = None) -> dict:
+    """Run CodeAgent over the registry, normally inside a task worker process.
 
-    The optional import fallback supports the standalone isolated task launcher.
+    call_server(name, arguments) reaches functions that must stay in the server.
     """
-    if function_callables is None:
-        function_callables = {}
-        for spec in functions:
-            target = spec.get("target")
-            if not target:
-                raise ValueError("In-process registered functions cannot run in an isolated task process")
-            module, name = target.split(":", 1)
-            function_callables[spec["name"]] = getattr(importlib.import_module(module), name)
     trace = trace or RunContext(artifacts_dir.resolve(), uuid.uuid4().hex, "coding_agent", "run_coding_task")
     token = current_run.set(trace)
     try:
         with operation("agent.run", **{"quant_mcp.request_id": trace.request_id}):
             result = _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds,
                                           model=model, trace=trace,
-                                          function_callables=function_callables or {},
-                                          event_loop=event_loop)
+                                          call_server=call_server)
             set_outcome(result["status"])
             return result
     finally:
@@ -96,7 +96,7 @@ def run_registered_task(prompt: str, functions: list[dict], artifacts_dir: Path,
 
 
 def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, model, trace,
-                         function_callables, event_loop):
+                         call_server):
     # smolagents executes generated code in its own thread. Capture the agent
     # span and run metadata here, then enter a fresh context for each tool call.
     execution_context = copy_context()
@@ -155,7 +155,6 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
             def __init__(self, spec):
                 self.spec = spec
                 self.name = spec["name"]
-                self.function = function_callables[self.name]
                 schema = spec["input_schema"]
                 self.description = spec["description"] + "\nArgument JSON schema: " + json.dumps(schema)
                 self.inputs = {
@@ -164,7 +163,7 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                            **({"nullable": True} if name not in schema.get("required", []) else {})}
                     for name, field in schema["properties"].items()
                 }
-                self.signature = inspect.signature(self.function, eval_str=True)
+                self.signature = _signature(schema)
                 super().__init__()
 
             @in_agent_context
@@ -183,23 +182,9 @@ def _run_registered_task(prompt, functions, artifacts_dir, timeout_seconds, *, m
                     try:
                         arguments = self.signature.bind(*args, **kwargs).arguments
                         if self.spec.get("execution") == "in_process":
-                            if inspect.iscoroutinefunction(self.function):
-                                if event_loop is None:
-                                    value = asyncio.run(self.function(**arguments))
-                                else:
-                                    future = asyncio.run_coroutine_threadsafe(
-                                        self.function(**arguments), event_loop,
-                                    )
-                                    try:
-                                        value = future.result(timeout=budget)
-                                    except TimeoutError:
-                                        future.cancel()
-                                        raise
-                            else:
-                                value = self.function(**arguments)
-                                if time.monotonic() - started > budget:
-                                    raise TimeoutError("In-process function exceeded its timeout")
-                            value = to_jsonable_python(value)
+                            if call_server is None:
+                                raise RuntimeError("This function is only available through the server")
+                            value = call_server(self.name, to_jsonable_python(arguments))
                         else:
                             value = asyncio.run(call_function(
                                 self.spec["target"], arguments, python_paths=python_paths,

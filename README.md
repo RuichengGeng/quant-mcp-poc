@@ -95,7 +95,7 @@ even a blank line is sent to the JSON-RPC parser and produces an `Invalid JSON`
 error. Send questions through your connected MCP client instead.
 
 The client should discover `price_option_t`, `calc_greeks_t`, `get_quote`,
-`get_quote_isolated`, and the [five built-in tools](#mcp-tools-and-task-results).
+`get_quote_isolated`, and the [six built-in tools](#mcp-tools-and-task-results).
 Try a [direct calculation, then a scenario report](#pricing-example).
 
 ## Pre-flight check
@@ -305,10 +305,10 @@ docstrings. It writes and executes Python, inspects observations, and can repair
 errors. Variables persist between its code actions within that task. It calls
 function wrappers directly—there is no MCP round trip back to its own server—and
 can save reports with artifact helpers. It does not browse repositories or import
-your office modules into its code interpreter. The agent runs in the server
-process and calls the same registered function objects as direct MCP calls.
-Isolated functions still run in fresh child processes; in-process functions share
-the server's resources.
+your office modules into its code interpreter. Each coding task runs in its own worker
+process, so it does not slow down or block direct tool calls. Isolated functions
+run in fresh child processes; in-process functions stay in the server, and the
+worker calls them there so they keep sharing the server's resources.
 
 ## Integrate your own library
 
@@ -500,13 +500,29 @@ values take priority. Keep real credentials out of version control.
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | Your exposed functions | Their typed parameters | The function's result, encoded by MCP. Scalar returns are wrapped in a `result` field in structured output. |
-| `run_coding_task` | `prompt`, `timeout_seconds=300` | Task response after completion/failure; default timeout is capped by the server maximum. |
+| `run_coding_task` | `prompt`, `timeout_seconds=300`, `wait_seconds=45` | Task response, or `status: "running"` with a `task_id` if it needs longer than `wait_seconds`. |
+| `cancel_task` | `task_id` | Stops a running task and the function it is executing. |
 | `list_tasks` | `limit=20` (1–100) | Recent task IDs, including tasks without completed results. |
-| `get_task_result` | `task_id` | Saved result object, up to 256 KiB inline. |
+| `get_task_result` | `task_id`, `wait_seconds=0` | `status: "running"`, or the saved result object, up to 256 KiB inline. |
 | `list_artifacts` | `task_id`, `offset=0`, `limit=100` (1–500) | File metadata and optional next page offset. |
 | `read_artifact` | `task_id`, `filename`, `offset=0`, `max_bytes=65536`, `encoding="utf-8"` | Content chunk, byte size and `next_offset`. |
 
-A coding-task response has this shape (IDs and paths below are illustrative):
+### Long-running tasks
+
+Many MCP clients give up on a tool call after about a minute, so
+`run_coding_task` waits at most `wait_seconds` and then hands back a task ID:
+
+```json
+{"task_id": "task_...", "status": "running", "elapsed_seconds": 45.0, "summary": "Still running. ..."}
+```
+
+Collect it with `get_task_result(task_id, wait_seconds=30)`, repeating while the
+status is `running`. Use `wait_seconds=0` on `run_coding_task` to return at once.
+If the client cancels the original `run_coding_task` request, the task is stopped,
+because nobody received its ID. Running tasks are held in memory: they stop with
+the server, while finished results stay on disk.
+
+A finished coding-task response has this shape (IDs and paths below are illustrative):
 
 ```json
 {
@@ -537,6 +553,7 @@ Check **both `status` and `task_type`**:
 | `needs_input` | `success` | The agent needs information; the requested analysis is not completed. |
 | `unsupported` | `failed` | Required capabilities are unavailable. |
 | `failed` | `failed` | Execution, configuration, deadline or agent failure. |
+| `failed` | `cancelled` | Stopped by `cancel_task` or a cancelled request. |
 
 These task types are model decisions constrained by final-answer checks. They are
 not a deterministic classifier. A direct tool error does not automatically start
@@ -764,8 +781,9 @@ call many functions; failed steps can be repaired. `task_worker_finished` descri
 the process exit, while `request_finished` describes the overall request outcome.
 A worker can exit normally after returning a failed task result.
 
-`request_finished.status` is `success`, `failed`, `timed_out`, `cancelled` or
-`rejected`. A busy server emits `request_rejected`; validation errors finish as
+`request_finished.status` is `success`, `failed`, `timed_out`, `cancelled`,
+`rejected`, or `running` when the request returned before its task finished; the
+later `task_worker_finished` event then closes the task. A busy server emits `request_rejected`; validation errors finish as
 `failed` without starting a function. An overall worker timeout is `timed_out`,
 while an agent that catches its own deadline error may return a failed result.
 
@@ -776,6 +794,7 @@ while an agent that catches its own deadline error may return a failed result.
 | `events.jsonl` | Global live timeline, including arrival before a task ID exists. |
 | `function_logs/<request_id>.log` | Direct function stdout/stderr and diagnostics. |
 | `<task_id>/events.jsonl` | Task progress from task creation through the parent's final event. |
+| `<task_id>/worker.log` | The task worker's stdout/stderr and diagnostics. |
 | `<task_id>/prompt.txt` | Original coding-task prompt. |
 | `<task_id>/registry.json` | Snapshot of exposed functions. |
 | `<task_id>/agent_instruction.md` | Agent instructions, when initialized. |
@@ -792,9 +811,7 @@ A downstream client can read a task's progress using the existing `read_artifact
 {"task_id":"task_...","filename":"events.jsonl"}
 ```
 
-Continue at `next_offset` for large files. `run_coding_task` waits for completion;
-it does not immediately return an ID for polling. Operators can obtain running
-IDs from `task_created`, and concurrent clients can use `list_tasks`. Reading a
+Continue at `next_offset` for large files. Reading a
 growing file gives a snapshot, not a streaming subscription. Global logs and
 direct-call diagnostics remain server-side files.
 
@@ -984,11 +1001,11 @@ server recursively over MCP.
 flowchart LR
     Client[MCP client assistant] -->|stdio MCP| Server[Framework server process]
     Server -->|Isolated direct call| Direct[Function process]
-    Server -->|run_coding_task| Agent[CodeAgent in background thread]
+    Server -->|run_coding_task| Agent[CodeAgent in task worker process]
     Agent <-->|Plans and code actions| Model[Configured model endpoint]
     Agent -->|Isolated registered function| Function[Function process]
     Server -->|In-process registered function| Service[Shared app service]
-    Agent -->|In-process registered function| Service
+    Agent -->|In-process registered function, over a private socket| Server
     Direct --> Library[Installed or local domain library]
     Function --> Library
     Service --> Library
@@ -1002,13 +1019,13 @@ that call; an in-process function runs in the server process. Isolated worker
 stdout/stderr go to a file, keeping the MCP stdout stream clean. In-process
 functions must log to stderr rather than print to stdout.
 
-**Agent execution:** the server allocates a task ID/directory and creates a
-CodeAgent in a background thread, using
+**Agent execution:** the server allocates a task ID/directory and starts a worker
+process, which creates a CodeAgent using
 registered function wrappers, `write_artifact`, `read_written_artifact`, and
 smolagents' `final_answer`. Generated Python runs in the agent's interpreter.
-Each wrapper dispatches to the callable stored in the shared registry. Isolated
-functions still start a child process; in-process functions use the same service
-instance as direct MCP calls. Results/errors become observations for the agent's
+Isolated functions start a child process; calls to in-process functions go back to
+the server over a private socket and use the same service instance as direct MCP
+calls. If the server dies, the worker and its functions stop themselves. Results/errors become observations for the agent's
 next action. The model can repair code within the configured budgets; this can
 also repeat side effects.
 
@@ -1043,29 +1060,36 @@ and injected tools, so they are not standalone replay scripts.
 
 | Limit | Default / maximum | Where configured |
 | --- | --- | --- |
-| Active direct calls/coding tasks | 2 per server instance | `MCPFramework(max_concurrent_calls=...)` |
-| Agent task deadline | 300 seconds by default; checked between agent steps and capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
+| Active direct calls | 2 per server instance | `MCPFramework(max_concurrent_calls=...)` |
+| Active coding tasks | 2 per server instance, separate from direct calls | `MCPFramework(max_concurrent_tasks=...)` |
+| Agent task deadline | 300 seconds by default; the worker is killed at the deadline. Capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
 | Individual function timeout | 60 seconds; must not exceed the server maximum | `app.expose(..., timeout_seconds=...)` |
-| Isolated function response size | 1 MiB serialized worker response | Fixed execution-helper limit; in-process results use MCP serialization. |
+| Isolated function response size | 1 MiB serialized worker response | Fixed execution-helper limit; in-process results use MCP serialization, or up to 64 MiB when called from a coding task. |
 | Agent-written artifact size | 1 MiB per file | Fixed artifact-writer limit. |
 | Artifact read chunk | 64 KiB default, 256 KiB maximum | `read_artifact(max_bytes=...)` |
 | Inline saved result | 256 KiB | `get_task_result`; larger files require chunked reads. |
 
-A coding task occupies one admission slot for its duration; its nested calls do
-not acquire additional server slots. Excess work is rejected with
+Coding tasks and direct calls have separate slots, so neither can lock out the
+other. A task's nested calls do not acquire direct-call slots. Excess work is rejected with
 "Server busy", rather than queued. Artifact reads do not use that admission limit.
 Model/action/call budgets are listed in the [configuration guide](#configure-the-model).
 
 Isolated function workers have their own process groups and can be terminated on
-timeout. In-process synchronous calls cannot be forcibly terminated, and an agent
-task deadline is checked between steps; set database and network timeouts. Use
+timeout, as can task workers. In-process synchronous calls cannot be forcibly
+terminated; set database and network timeouts. A coding task stops waiting for one
+at its timeout, but the call keeps running in the server until it returns. Use
 isolated execution for functions that require a hard timeout. Cancellation or
-timeout does not roll back a database write or other external side effect. MCP
-calls wait for completion; there is no durable submit/poll queue.
+timeout does not roll back a database write or other external side effect. Task
+IDs support submit-and-poll, but the queue is not durable across restarts.
 
 ## Deployment boundaries
 
-The default is a local stdio service. The registry and import restrictions describe
+The default is a local stdio service. To run one shared HTTP server instead, pass
+the address to `MCPFramework(..., host="0.0.0.0", port=8000)` and start it with
+`app.run(transport="streamable-http")`; clients connect to `http://<server>:8000/mcp`.
+Anyone who can reach that address can use every tool and read every task.
+
+The registry and import restrictions describe
 offered capabilities; process separation is **not an operating-system sandbox**.
 Function processes inherit the server account's environment and permissions.
 

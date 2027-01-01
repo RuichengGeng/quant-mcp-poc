@@ -31,3 +31,28 @@ def otel_spans(monkeypatch):
     monkeypatch.setattr(tracing, "tracer", provider.get_tracer("quant_mcp"))
     yield exporter
     provider.shutdown()
+
+
+@pytest.fixture
+def worker_model(tmp_path, monkeypatch):
+    """Script the model inside task workers, which do not share test monkeypatches."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("SMOLAGENTS_PLANNING_INTERVAL", "0")
+
+    def install(scripts):
+        (tmp_path / "sitecustomize.py").write_text(f'''import sys
+if "quant_mcp.task_process" in sys.orig_argv:
+    from smolagents.models import ChatMessage, Model
+    from quant_mcp.agent import registered
+
+    class ScriptModel(Model):
+        scripts = iter({list(scripts)!r})
+        def __init__(self):
+            super().__init__(model_id="test-model")
+        def generate(self, messages, **kwargs):
+            return ChatMessage(role="assistant", content="<code>\\n" + next(self.scripts) + "\\n</code>")
+
+    registered.build_model = lambda timeout: ScriptModel()
+''')
+
+    return install

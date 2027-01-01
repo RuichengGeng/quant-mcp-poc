@@ -20,8 +20,9 @@ from opentelemetry.trace import SpanKind
 
 from quant_mcp.artifacts import ArtifactStore
 from quant_mcp.function_process import call_function
-from quant_mcp.agent.registered import run_registered_task
+from quant_mcp.bridge import encode_reply
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
+from quant_mcp.tasks import CodingTasks
 from quant_mcp.tracing import configure_telemetry, flush_telemetry, operation, set_outcome
 
 class _TracedMCP(FastMCP):
@@ -110,51 +111,75 @@ class MCPFramework:
     """
 
     def __init__(self, name: str, *, artifacts_dir: str | Path,
-                 max_concurrent_calls: int = 2,
+                 max_concurrent_calls: int = 2, max_concurrent_tasks: int = 2,
                  max_timeout_seconds: int = 300, telemetry_setup: str | None = None, **mcp_options):
-        if max_concurrent_calls < 1 or max_timeout_seconds < 1:
+        if max_concurrent_calls < 1 or max_concurrent_tasks < 1 or max_timeout_seconds < 1:
             raise ValueError("Concurrency and timeout limits must be positive")
         configure_telemetry(telemetry_setup)
         setup_progress_logging()
         self._functions: list[dict] = []
-        self._function_callables: dict[str, Callable] = {}
+        self._server_functions: dict[str, tuple[Callable, Any, int]] = {}
         self._managed_resources: list[Any] = []
         self.artifacts = ArtifactStore(Path(artifacts_dir))
         self.max_timeout_seconds = max_timeout_seconds
         self.max_concurrent_calls = max_concurrent_calls
         self.telemetry_setup = telemetry_setup
         self._active = 0
+        self.tasks = CodingTasks(self.artifacts.root, max_concurrent_tasks)
         self._names: set[str] = set()
         self._modes: dict[str, str] = {}
         self.mcp = _TracedMCP(name, self.artifacts.root, self._modes, telemetry_setup, **mcp_options)
 
-        async def run_coding_task(prompt: str, timeout_seconds: int = min(300, self.max_timeout_seconds)) -> dict:
+        async def run_coding_task(prompt: str, timeout_seconds: int = min(300, self.max_timeout_seconds),
+                                  wait_seconds: int = 45) -> dict:
             """Use smolagents to compose the exposed functions in Python.
 
-            Returns task_id, status, summary, metrics and artifacts. Read saved
-            results with get_task_result/list_artifacts/read_artifact afterwards.
-            Code runs locally with the server's permissions.
+            Returns task_id, status, summary, metrics and artifacts. If the task
+            needs longer than wait_seconds, status is "running": keep the task_id
+            and call get_task_result until it finishes. Do not start it again.
+            Read saved files with list_artifacts/read_artifact afterwards.
+            Code runs in a separate process with the server's permissions.
             """
             if not prompt.strip():
                 raise ValueError("prompt must not be empty")
             self._check_timeout(timeout_seconds)
+            self._check_wait(wait_seconds)
             trace = current_run.get()
             if trace is None:
                 raise RuntimeError("Coding task requires an active MCP request context")
-            import anyio
-            return await anyio.to_thread.run_sync(functools.partial(
-                run_registered_task, prompt, list(self._functions), self.artifacts.root,
-                timeout_seconds, function_callables=dict(self._function_callables),
-                event_loop=asyncio.get_running_loop(), trace=trace,
-            ))
+            if self.tasks.busy:
+                trace.status = "rejected"
+                emit_event(trace, "request_rejected", reason="server_busy")
+                raise RuntimeError("Server busy with other coding tasks; retry later")
+            task_id = self.tasks.start(
+                trace, prompt, timeout_seconds, functions=list(self._functions),
+                python_paths=self._python_paths(), call=self._call_server_function)
+            try:
+                return await self.tasks.wait(task_id, wait_seconds) or self.tasks.status(task_id)
+            except asyncio.CancelledError:
+                # The caller never received the ID, so nobody could collect this.
+                self.tasks.cancel(task_id)
+                raise
 
         def list_tasks(limit: int = 20) -> list[dict]:
             """List recent task IDs; use get_task_result for their status and summary."""
             return self.artifacts.list_tasks(limit)
 
-        def get_task_result(task_id: str) -> dict:
-            """Read a saved task's structured result, metrics and artifact references."""
-            return self.artifacts.result(task_id)
+        async def get_task_result(task_id: str, wait_seconds: int = 0) -> dict:
+            """Read a task's structured result, metrics and artifact references.
+
+            An unfinished task returns status "running". Set wait_seconds (for
+            example 30) to wait for it instead of calling repeatedly.
+            """
+            self._check_wait(wait_seconds)
+            await self.tasks.wait(task_id, wait_seconds)
+            return self.tasks.status(task_id) or await asyncio.to_thread(self.artifacts.result, task_id)
+
+        async def cancel_task(task_id: str) -> dict:
+            """Stop a running coding task. Finished tasks are left unchanged."""
+            if not self.tasks.cancel(task_id):
+                raise ValueError("Task is not running on this server")
+            return {"task_id": task_id, "status": "cancelling"}
 
         def list_artifacts(task_id: str, offset: int = 0, limit: int = 100) -> dict:
             """List a task's files, relative filenames, sizes and MIME types."""
@@ -169,14 +194,41 @@ class MCPFramework:
             """
             return self.artifacts.read(task_id, filename, offset, max_bytes, encoding)
 
-        for function in (run_coding_task, list_tasks, get_task_result, list_artifacts, read_artifact):
-            self._register(function, read_only=function is not run_coding_task,
-                           limited=function is run_coding_task,
+        for function in (run_coding_task, cancel_task, list_tasks, get_task_result,
+                         list_artifacts, read_artifact):
+            self._register(function, read_only=function not in (run_coding_task, cancel_task),
                            mode="coding_agent" if function is run_coding_task else "artifact")
 
     def _check_timeout(self, timeout_seconds: int) -> None:
         if not 1 <= timeout_seconds <= self.max_timeout_seconds:
             raise ValueError(f"timeout_seconds must be 1..{self.max_timeout_seconds}")
+
+    def _check_wait(self, wait_seconds: int) -> None:
+        if not 0 <= wait_seconds <= self.max_timeout_seconds:
+            raise ValueError(f"wait_seconds must be 0..{self.max_timeout_seconds}")
+
+    async def _call_server_function(self, name: str, arguments: dict) -> bytes:
+        """Run an in-process function for a task worker, off the event loop."""
+        import anyio
+        from pydantic_core import to_jsonable_python
+
+        if name not in self._server_functions:
+            raise ValueError(f"Unknown in-process function: {name}")
+        function, metadata, timeout_seconds = self._server_functions[name]
+        # Validate like a direct MCP call, including nested Pydantic arguments.
+        kwargs = metadata.arg_model.model_validate(arguments).model_dump_one_level()
+
+        def encode(value):
+            return encode_reply(to_jsonable_python(value))
+
+        # Large results are encoded in the thread too. A timed-out sync function
+        # cannot be killed; its thread finishes in the background.
+        with anyio.fail_after(timeout_seconds):
+            if inspect.iscoroutinefunction(function):
+                value = await function(**kwargs)
+                return await anyio.to_thread.run_sync(encode, value, abandon_on_cancel=True)
+            return await anyio.to_thread.run_sync(
+                lambda: encode(function(**kwargs)), abandon_on_cancel=True)
 
     def manage(self, resource: Any) -> Any:
         """Register an app-owned service for cleanup when the server stops.
@@ -335,14 +387,16 @@ class MCPFramework:
         invoke.__signature__ = signature
         self._register(invoke, name=name, read_only=read_only, limited=True)
         from mcp.server.fastmcp.utilities.func_metadata import func_metadata
+        metadata = func_metadata(function)
         self._functions.append({
             "name": tool_name, "target": import_target,
             "description": inspect.getdoc(function) or f"Call {tool_name}.",
-            "input_schema": func_metadata(function).arg_model.model_json_schema(),
+            "input_schema": metadata.arg_model.model_json_schema(),
             "timeout_seconds": timeout_seconds,
             "execution": execution,
         })
-        self._function_callables[tool_name] = function
+        if execution == "in_process":
+            self._server_functions[tool_name] = (function, metadata, timeout_seconds)
         return function
 
     def run(self, transport: str = "stdio") -> None:

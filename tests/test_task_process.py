@@ -42,6 +42,8 @@ app.expose(add)
 app.run()
 ''')
 
+    worker_log = []
+
     async def exercise():
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([
@@ -63,7 +65,7 @@ app.run()
                     assert result["status"] == "success", result
                     assert result["metrics"] == {"value": 3}
                     assert Path(result["task_dir"]).parent == artifacts
-                    assert "worker_log" not in result
+                    worker_log.append(Path(result["task_dir"]) / "worker.log")
                     report = await session.call_tool("read_artifact", {
                         "task_id": result["task_id"], "filename": "outputs/answer.txt",
                     })
@@ -72,7 +74,8 @@ app.run()
                     assert (await session.list_tools()).tools
 
     asyncio.run(exercise())
-    stderr = (tmp_path / "stderr.log").read_text()
-    assert "worker-python-noise" in stderr and "worker-native-noise" in stderr
-    assert '"name": "agent.run"' in stderr
-    assert '"name": "model.generate"' in stderr
+    log = worker_log[0].read_text()
+    assert "worker-python-noise" in log and "worker-native-noise" in log
+    assert '"name": "agent.run"' in log
+    assert '"name": "model.generate"' in log
+    assert "worker-python-noise" not in (tmp_path / "stderr.log").read_text()
