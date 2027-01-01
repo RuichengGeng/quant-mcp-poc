@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 
 
-def _frame(payload: bytes) -> bytes:
+def frame(payload: bytes) -> bytes:
     return len(payload).to_bytes(4, "big") + payload
 
 
@@ -44,7 +44,7 @@ async def serve_calls(channel: socket.socket,
                 reply = await call(request["name"], request["arguments"])
             except Exception as exc:
                 reply = encode_reply(error=exc)
-            writer.write(_frame(reply))
+            writer.write(frame(reply))
             await writer.drain()
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
@@ -68,14 +68,13 @@ def exit_with_parent(descriptor: int) -> None:
     threading.Thread(target=watch, daemon=True, name="parent-watch").start()
 
 
-class ServerBridge:
-    """Worker side: blocking calls to functions that live in the server process."""
+class Channel:
+    """Child side of a socket pair; the process group ends when the parent does."""
 
     def __init__(self, descriptor: int):
         self._socket = socket.socket(fileno=descriptor)
-        self._lock = threading.Lock()
-        self._replies: queue.Queue[bytes] = queue.Queue()
-        threading.Thread(target=self._receive, daemon=True, name="server-bridge").start()
+        self._frames: queue.Queue[bytes] = queue.Queue()
+        threading.Thread(target=self._receive, daemon=True, name="parent-channel").start()
 
     def _read(self, size: int) -> bytes:
         data = bytearray()
@@ -87,19 +86,34 @@ class ServerBridge:
         return bytes(data)
 
     def _receive(self) -> None:
+        # Reading continuously notices a closed channel even during a long call.
         try:
             while True:
-                self._replies.put(self._read(int.from_bytes(self._read(4), "big")))
+                self._frames.put(self._read(int.from_bytes(self._read(4), "big")))
         except (EOFError, OSError):
             _kill_own_group()
+
+    def send(self, payload: bytes) -> None:
+        self._socket.sendall(frame(payload))
+
+    def receive(self) -> bytes:
+        return self._frames.get()
+
+
+class ServerBridge:
+    """Worker side: blocking calls to functions that live in the server process."""
+
+    def __init__(self, descriptor: int):
+        self._channel = Channel(descriptor)
+        self._lock = threading.Lock()
 
     def call(self, name: str, arguments: dict) -> Any:
         payload = json.dumps({"name": name, "arguments": arguments}).encode()
         if len(payload) > MAX_FRAME_BYTES:
             raise ValueError("Function arguments exceed 64 MiB")
         with self._lock:
-            self._socket.sendall(_frame(payload))
-            reply = json.loads(self._replies.get())
+            self._channel.send(payload)
+            reply = json.loads(self._channel.receive())
         if reply["ok"]:
             return reply["value"]
         raise (TimeoutError if reply["timed_out"] else RuntimeError)(reply["error"])

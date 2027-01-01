@@ -16,6 +16,7 @@ Runnable examples remain in `examples/`; their instructions are included below.
 - [Request workflow](#what-happens-when-a-user-asks-a-question)
 - [Integrate your own library](#integrate-your-own-library)
 - [Tool categories and knowledge](#tool-categories-and-knowledge)
+- [pandas and saved scripts](#pandas-and-saved-scripts)
 - [Model configuration](#configure-the-model)
 - [MCP tools, results and artifacts](#mcp-tools-and-task-results)
 - [Logging and OpenTelemetry](#logging-and-tracing)
@@ -307,8 +308,8 @@ errors. Variables persist between its code actions within that task. It calls
 function wrappers directly—there is no MCP round trip back to its own server—and
 can save reports with artifact helpers. It does not browse repositories or import
 your office modules into its code interpreter. Each coding task runs in its own worker
-process, so it does not slow down or block direct tool calls. Isolated functions
-run in fresh child processes; in-process functions stay in the server, and the
+process, so it does not slow down or block direct tool calls. A task runs all its
+isolated functions in one reused child process; in-process functions stay in the server, and the
 worker calls them there so they keep sharing the server's resources.
 
 ## Integrate your own library
@@ -402,13 +403,14 @@ is shared, so there is no second list of tools to maintain for the agent.
 | Named, typed arguments | Annotate every parameter and the return value. Positional-only parameters, `*args` and `**kwargs` need a wrapper. |
 | Useful docstring | State what it does, when to use it, argument units, sign conventions, defaults, return keys and relevant errors. Both assistants depend on this information. |
 | Serializable values | Return JSON-compatible values or Pydantic models. Convert DataFrames/custom objects in a thin wrapper. |
-| Sync or async | Both are supported. Isolated calls use a fresh process; in-process calls run in the server process. |
+| Sync or async | Both are supported. Isolated direct calls use a fresh process, and a coding task reuses one process for its calls; in-process calls run in the server process. |
 | Explicit data locations | Isolated calls use temporary working directories. Do not rely on the server's current directory for input files. |
 
 Use `app.expose(function, name="tool_alias")` to publish the same alias to MCP and
 the agent. Names must be valid Python identifiers. Duplicate names, built-in MCP
 names, and the agent's helpers (`final_answer`, `write_artifact`,
-`read_written_artifact`, `search_tools`, `describe_tool`, `read_knowledge`) are reserved.
+`read_written_artifact`, `search_tools`, `describe_tool`, `read_knowledge`,
+`save_script_draft`) are reserved.
 
 The existing [framework example server](examples/framework_server.py) includes
 two CSV-backed tools using the same mock data:
@@ -536,6 +538,86 @@ what it read, so put a rule that must never be broken into a function instead.
 Contract specifications in the starter files are for orientation; take them from your
 reference data when they affect a number.
 
+## pandas and saved scripts
+
+### pandas and numpy
+
+Generated code can import `numpy` and `pandas`. Change the list with
+`MCPFramework(..., agent_imports=("numpy", "pandas", "scipy"))`; each package must be
+installed. DataFrames and numpy values can be passed to your functions and returned in
+the answer: the framework turns rows into JSON and midnight timestamps into
+`YYYY-MM-DD`. Your functions must still return JSON-compatible values.
+
+Allowing pandas also allows its file functions, such as `read_csv`, with the server
+account's permissions. Generated code works on copies of what your functions return.
+
+### Saved scripts
+
+A good analysis can become an approved script, which later tasks call like a function
+instead of writing the same code again. Set the folder first:
+
+```python
+app = MCPFramework("risk-desk", artifacts_dir="artifacts", scripts_dir="scripts")
+```
+
+1. **Draft.** Call `run_coding_task` with `save_script=true`, or ask for a reusable script
+   in the prompt. The agent writes one, and it is saved only if it reproduces the
+   task's result in a clean interpreter. Drafts are ordinary task files under
+   `outputs/scripts/`, and other tasks are not offered them.
+2. **Approve.** Read the code, then approve it on the server. This tests it again and
+   copies it to `scripts_dir`. Commit both files to git.
+
+   ```bash
+   quant-mcp-scripts office_server.py list
+   ```
+
+   ```bash
+   quant-mcp-scripts office_server.py approve var_change_by_desk
+   ```
+
+3. **Reuse.** Every task lists the approved scripts first and points out the closest match
+   to the request. The result's `scripts_used` shows what was called.
+
+Approval is a command rather than an MCP tool, so an AI cannot approve its own work.
+
+You can also write scripts by hand. See
+[`trader_period_review.py`](examples/scripts/risk/trader_period_review.py):
+
+```python
+"""
+category: risk
+description: Review one trader over a period: total P&L, worst day and maximum drawdown.
+use_when: trader review, trader summary
+not_for: desk totals across several traders
+"""
+import pandas as pd
+
+
+def run(trader: str, start_date: str, end_date: str) -> dict:
+    pnl = pd.DataFrame(get_trader_pnl(trader, start_date, end_date))
+    return {"total_pnl": pnl["pnl"].sum()}
+```
+
+Registered functions are available by name. Use `not_for` to prevent a near match from
+being used for the wrong question. Then record its test:
+
+```bash
+quant-mcp-scripts office_server.py record trader_period_review '{"trader": "ALICE", "start_date": "2026-10-01", "end_date": "2026-12-31"}'
+```
+
+Rerun all stored tests after changing your functions, for example in CI:
+
+```bash
+quant-mcp-scripts office_server.py test
+```
+
+A script is **withheld** from the agent when its last test failed, it was edited after
+testing, or one of its tools was removed or changed its arguments. `list` and the
+pre-flight check show why. Choose test arguments whose data no longer changes, such as
+past dates. A change inside a function is only noticed when you run `test`.
+
+The model still decides whether to call a script, so reuse is likely but not guaranteed.
+
 ## Configure the model
 
 The internal agent needs credentials independently of the client assistant. Direct
@@ -575,7 +657,7 @@ values take priority. Keep real credentials out of version control.
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | Your exposed functions | Their typed parameters | The function's result, encoded by MCP. Scalar returns are wrapped in a `result` field in structured output. |
-| `run_coding_task` | `prompt`, `timeout_seconds=300`, `wait_seconds=45` | Task response, or `status: "running"` with a `task_id` if it needs longer than `wait_seconds`. |
+| `run_coding_task` | `prompt`, `timeout_seconds=300`, `wait_seconds=45`, `save_script=false` | Task response, or `status: "running"` with a `task_id` if it needs longer than `wait_seconds`. |
 | `cancel_task` | `task_id` | Stops a running task and the function it is executing. |
 | `list_tasks` | `limit=20` (1–100) | Recent task IDs, including tasks without completed results. |
 | `get_task_result` | `task_id`, `wait_seconds=0` | `status: "running"`, or the saved result object, up to 256 KiB inline. |
@@ -610,7 +692,8 @@ A finished coding-task response has this shape (IDs and paths below are illustra
   "metrics": {"total_value": 700.0},
   "assumptions": [],
   "artifacts": [{"name": "values.csv", "path": "outputs/values.csv"}],
-  "knowledge_used": ["value_at_risk"]
+  "knowledge_used": ["value_at_risk"],
+  "scripts_used": []
 }
 ```
 
@@ -1099,7 +1182,8 @@ functions must log to stderr rather than print to stdout.
 process, which creates a CodeAgent using
 registered function wrappers, the artifact, tool-search and knowledge helpers, and
 smolagents' `final_answer`. Generated Python runs in the agent's interpreter.
-Isolated functions start a child process; calls to in-process functions go back to
+Isolated functions share one child process for the whole task, which is restarted after
+a timeout or crash; they therefore share module state within a task. Calls to in-process functions go back to
 the server over a private socket and use the same service instance as direct MCP
 calls. If the server dies, the worker and its functions stop themselves. Results/errors become observations for the agent's
 next action. The model can repair code within the configured budgets; this can
@@ -1117,7 +1201,7 @@ library dependencies.
 | --- | --- |
 | Exposed function registry | Server instance; shared by MCP and smolagents. |
 | Agent variables and observations | One coding task, across its code actions. |
-| Isolated function objects and connections | One function process; not retained for the next call. |
+| Isolated function objects and connections | One direct call, or one coding task. |
 | In-process service state, connections and cache | Server process; retained between calls and cleared when it restarts. |
 | Agent conversation across separate MCP tasks | Not shared. Pass required context in the next task's prompt. |
 | Results, reports and diagnostics | Persist on disk until removed by the operator; no automatic retention policy. |
@@ -1140,7 +1224,7 @@ and injected tools, so they are not standalone replay scripts.
 | Active coding tasks | 2 per server instance, separate from direct calls | `MCPFramework(max_concurrent_tasks=...)` |
 | Agent task deadline | 300 seconds by default; the worker is killed at the deadline. Capped by server maximum | `run_coding_task(timeout_seconds=...)`, `max_timeout_seconds` |
 | Individual function timeout | 60 seconds; must not exceed the server maximum | `app.expose(..., timeout_seconds=...)` |
-| Isolated function response size | 1 MiB serialized worker response | Fixed execution-helper limit; in-process results use MCP serialization, or up to 64 MiB when called from a coding task. |
+| Isolated function response size | 1 MiB for a direct call, 64 MiB inside a coding task | Fixed execution-helper limit; in-process results use MCP serialization, or up to 64 MiB when called from a coding task. |
 | Agent-written artifact size | 1 MiB per file | Fixed artifact-writer limit. |
 | Artifact read chunk | 64 KiB default, 256 KiB maximum | `read_artifact(max_bytes=...)` |
 | Inline saved result | 256 KiB | `get_task_result`; larger files require chunked reads. |
@@ -1188,6 +1272,7 @@ examples/
   risk_desk_server.py  Categorised tools and desk knowledge
   risk_desk/           Synthetic market data, trader metrics and risk analytics
   desk_knowledge/      Example house rules
+  scripts/             Example approved script with its stored test
   telemetry_config.py  Optional application-owned OpenTelemetry SDK setup
   pricing/             Separate example library, excluded from the framework package
   tests/               Numerical tests for the pricing example

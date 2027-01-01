@@ -29,6 +29,7 @@ app = MCPFramework(
     artifacts_dir=ROOT.parent / "artifacts",
     categories={category: description for category, (description, _) in TOOLS.items()},
     knowledge_dir=ROOT / "desk_knowledge",
+    scripts_dir=ROOT / "scripts",
 )
 for category, (_, functions) in TOOLS.items():
     for function in functions:

@@ -66,11 +66,14 @@ async def call_function(target: str, arguments: dict, *, python_paths: tuple[Pat
         return payload["value"]
 
 
-async def main() -> None:
+async def run_function(request: dict, tools: dict | None = None) -> object:
+    """Run one library function in this process and return a JSON-compatible value.
+
+    tools caches resolved functions when the process serves several calls.
+    """
     from mcp.server.fastmcp.tools import Tool
 
-    exit_with_parent(int(sys.argv[3]))
-    request = json.loads(Path(sys.argv[1]).read_text())
+    tools = {} if tools is None else tools
     run = RunContext.from_payload(request["run_context"]) if request.get("run_context") else None
     configure_telemetry(run.telemetry_setup if run else None)
     token = current_run.set(run)
@@ -80,20 +83,30 @@ async def main() -> None:
                 if run:
                     span.set_attribute("quant_mcp.request_id", run.request_id)
                 try:
-                    module, name = request["target"].split(":", 1)
-                    function = getattr(importlib.import_module(module), name)
-                    result = await Tool.from_function(function).run(request["arguments"])
-                    payload = {"ok": True, "value": to_jsonable_python(result)}
+                    if request["target"] not in tools:
+                        module, name = request["target"].split(":", 1)
+                        tools[request["target"]] = Tool.from_function(getattr(importlib.import_module(module), name))
+                    value = to_jsonable_python(await tools[request["target"]].run(request["arguments"]))
                     set_outcome("success")
+                    return value
                 except Exception as exc:
                     traceback.print_exc()
                     span.set_attribute("error.type", type(exc).__name__)
                     set_outcome("failed")
-                    payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        Path(sys.argv[2]).write_text(json.dumps(payload))
+                    raise
     finally:
         current_run.reset(token)
-        flush_telemetry()
+
+
+async def main() -> None:
+    exit_with_parent(int(sys.argv[3]))
+    request = json.loads(Path(sys.argv[1]).read_text())
+    try:
+        payload = {"ok": True, "value": await run_function(request)}
+    except Exception as exc:
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    Path(sys.argv[2]).write_text(json.dumps(payload))
+    flush_telemetry()
 
 
 if __name__ == "__main__":

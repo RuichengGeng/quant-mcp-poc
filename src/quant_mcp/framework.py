@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import asyncio
 import importlib
+import importlib.util
 import inspect
 import os
 import keyword
@@ -25,6 +26,7 @@ from quant_mcp.agent.registered import HELPER_NAMES
 from quant_mcp.bridge import encode_reply
 from quant_mcp.knowledge import BUILTIN_DIR, load_knowledge
 from quant_mcp.progress import RunContext, current_run, emit_event, flush_progress_logs, logger, setup_progress_logging
+from quant_mcp.scripts import load_scripts
 from quant_mcp.tasks import CodingTasks
 from quant_mcp.tracing import configure_telemetry, flush_telemetry, operation, set_outcome
 
@@ -118,16 +120,26 @@ class MCPFramework:
                  max_timeout_seconds: int = 300, telemetry_setup: str | None = None,
                  categories: dict[str, str] | None = None,
                  knowledge_dir: str | Path | None = None, builtin_knowledge: bool = True,
+                 scripts_dir: str | Path | None = None,
+                 agent_imports: tuple[str, ...] = ("numpy", "pandas"),
                  **mcp_options):
         """categories maps the allowed tool categories to descriptions; omit it to
         allow any. knowledge_dir adds your Markdown files to the built-in ones and
-        replaces those with the same name.
+        replaces those with the same name. scripts_dir holds approved scripts.
+        agent_imports are the packages that generated code may import.
         """
         if max_concurrent_calls < 1 or max_concurrent_tasks < 1 or max_timeout_seconds < 1:
             raise ValueError("Concurrency and timeout limits must be positive")
         self.categories = dict(categories) if categories else None
         self.knowledge_dirs = [str(Path(path).expanduser().resolve()) for path in
                                ([BUILTIN_DIR] if builtin_knowledge else []) + ([knowledge_dir] if knowledge_dir else [])]
+        self.scripts_dir = Path(scripts_dir).expanduser().resolve() if scripts_dir else None
+        if self.scripts_dir is not None and not self.scripts_dir.is_dir():
+            raise ValueError(f"scripts_dir does not exist: {self.scripts_dir}")
+        self.agent_imports = list(agent_imports)
+        for package in self.agent_imports:
+            if importlib.util.find_spec(package) is None:
+                raise ValueError(f"agent_imports package is not installed: {package}")
         load_knowledge(self.knowledge_dirs)  # Report mistakes at startup, not in a task.
         configure_telemetry(telemetry_setup)
         setup_progress_logging()
@@ -145,13 +157,15 @@ class MCPFramework:
         self.mcp = _TracedMCP(name, self.artifacts.root, self._modes, telemetry_setup, **mcp_options)
 
         async def run_coding_task(prompt: str, timeout_seconds: int = min(300, self.max_timeout_seconds),
-                                  wait_seconds: int = 45) -> dict:
+                                  wait_seconds: int = 45, save_script: bool = False) -> dict:
             """Use smolagents to compose the exposed functions in Python.
 
             Returns task_id, status, summary, metrics and artifacts. If the task
             needs longer than wait_seconds, status is "running": keep the task_id
             and call get_task_result until it finishes. Do not start it again.
             Read saved files with list_artifacts/read_artifact afterwards.
+            Set save_script when the user wants to repeat this analysis later: the
+            agent also drafts a reusable script for the server's owner to approve.
             Code runs in a separate process with the server's permissions.
             """
             if not prompt.strip():
@@ -168,7 +182,9 @@ class MCPFramework:
             task_id = self.tasks.start(
                 trace, prompt, timeout_seconds, functions=list(self._functions),
                 python_paths=self._python_paths(), call=self._call_server_function,
-                catalog={"categories": self.categories or {}, "knowledge_dirs": self.knowledge_dirs})
+                catalog={"categories": self.categories or {}, "knowledge_dirs": self.knowledge_dirs,
+                         "scripts_dir": str(self.scripts_dir) if self.scripts_dir else None,
+                         "agent_imports": self.agent_imports, "save_script": save_script})
             try:
                 return await self.tasks.wait(task_id, wait_seconds) or self.tasks.status(task_id)
             except asyncio.CancelledError:
@@ -244,6 +260,10 @@ class MCPFramework:
                 return await anyio.to_thread.run_sync(encode, value, abandon_on_cancel=True)
             return await anyio.to_thread.run_sync(
                 lambda: encode(function(**kwargs)), abandon_on_cancel=True)
+
+    def load_scripts(self):
+        """Return approved scripts that are offered, and the reason others are withheld."""
+        return load_scripts(self.scripts_dir, self._functions, HELPER_NAMES)
 
     def manage(self, resource: Any) -> Any:
         """Register an app-owned service for cleanup when the server stops.

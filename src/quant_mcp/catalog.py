@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from quant_mcp.knowledge import Knowledge
+from quant_mcp.scripts import Script
 
 GENERAL = "general"
 # A small registry is described in full, a medium one by summary line, and a
@@ -54,10 +55,12 @@ def _within(category: str, parent: str) -> bool:
 
 
 class Catalog:
-    def __init__(self, functions: list[dict], categories: dict[str, str], knowledge: Knowledge):
+    def __init__(self, functions: list[dict], categories: dict[str, str], knowledge: Knowledge,
+                 scripts: dict[str, Script] | None = None):
         self.functions = {spec["name"]: spec for spec in functions}
         self.categories = categories
         self.knowledge = knowledge
+        self.scripts = scripts or {}
 
     @staticmethod
     def _summary(spec: dict) -> str:
@@ -65,7 +68,10 @@ class Catalog:
         return line if len(line) <= 200 else line[:197] + "..."
 
     def describe(self, name: str) -> str:
-        """Everything needed to call one tool correctly."""
+        """Everything needed to call one tool or script correctly."""
+        if name in self.scripts:
+            spec = self.scripts[name].spec
+            return f"{signature(spec)}\n{spec['description']}\nSource:\n{self.scripts[name].source}"
         if name not in self.functions:
             raise ValueError(f"Unknown tool {name!r}; use search_tools to find the right name")
         spec = self.functions[name]
@@ -102,12 +108,31 @@ class Catalog:
                 "describe_tool(name) before the first use.\n"
                 + "\n".join(heading(category, specs) for category, specs in groups.items()))
 
+    def _script_line(self, script: Script) -> str:
+        return f"- {signature(script.spec)} [{script.category}]: {script.spec['description']}"
+
+    def scripts_overview(self, request: str) -> str:
+        """Approved scripts for the prompt, pointing out the closest to the request."""
+        if not self.scripts:
+            return ""
+        terms = _words(request) - STOPWORDS
+        scored = {name: _score(terms, name, f"{script.category} {script.fields['description']} "
+                                            f"{script.fields.get('use_when', '')}")
+                  for name, script in self.scripts.items()}
+        closest = [name for name in sorted(scored, key=lambda name: -scored[name]) if scored[name] >= 3][:3]
+        listing = "\n".join(map(self._script_line, self.scripts.values()))
+        if len(listing) > MAX_FULL_CHARS:
+            listing = "\n".join([f"{len(self.scripts)} scripts; find others with search_tools.",
+                                 *(self._script_line(self.scripts[name]) for name in closest)])
+        return listing + (f"\nClosest to this request by keywords: {', '.join(closest)}" if closest else "")
+
     def search(self, query: str = "", category: str = "", limit: int = 15) -> dict[str, Any]:
         if not 1 <= limit <= 50:
             raise ValueError("limit must be between 1 and 50")
         category = category.strip("/")
         known = set(self.categories) | {spec["category"] for spec in self.functions.values()} | {
-            topic.category for topic in self.knowledge.topics.values()}
+            topic.category for topic in self.knowledge.topics.values()} | {
+            script.category for script in self.scripts.values()}
         if category and not any(_within(item, category) for item in known):
             raise ValueError(f"Unknown category {category!r}. Available: {', '.join(sorted(known))}")
         terms = _words(query) - STOPWORDS
@@ -123,7 +148,10 @@ class Catalog:
                       for spec in self.functions.values()])
         topics = rank([{"name": topic.name, "category": topic.category, "text": topic.description}
                        for topic in self.knowledge.topics.values()])
+        scripts = rank([{"name": script.name, "category": script.category, "text": script.spec["description"],
+                         "line": self._script_line(script)} for script in self.scripts.values()])
         return {
+            "approved_scripts": [item["line"] for item in scripts[:limit]],
             "tools": [{key: item[key] for key in ("call", "category", "summary")} for item in tools[:limit]],
             "more_tools": max(0, len(tools) - limit),
             "knowledge": [{"name": item["name"], "description": item["text"]} for item in topics[:limit]],

@@ -1,0 +1,26 @@
+{
+  "arguments": {
+    "trader": "ALICE",
+    "start_date": "2026-10-01",
+    "end_date": "2026-12-31"
+  },
+  "expected": {
+    "trader": "ALICE",
+    "days": 66,
+    "total_pnl": -57296.189999999995,
+    "worst_day": {
+      "date": "2026-11-13",
+      "pnl": -13577.31
+    },
+    "max_drawdown": -100572.8,
+    "closing_var": -11262.630193963727,
+    "days_worse_than_closing_var": 3,
+    "currency": "USD"
+  },
+  "source": "5ed280ac3db32ed0",
+  "tools": {
+    "get_trader_pnl": "dfd35251ad8ae4c0",
+    "get_trader_var": "2fc851e6dc421bd4",
+    "calculate_drawdown": "a006944c321c4e5a"
+  }
+}

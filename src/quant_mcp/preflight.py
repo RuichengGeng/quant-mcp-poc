@@ -143,6 +143,11 @@ def inspect_application(server, attribute, folder, timeout):
             traceback.print_exc()
             rows.append(check("artifacts", "FAIL", f"Artifacts directory is not writable ({type(exc).__name__}).",
                               "Choose a writable artifacts_dir or correct its filesystem permissions."))
+        if app.scripts_dir is not None:
+            offered, withheld = app.load_scripts()
+            rows.append(check("scripts", "WARN" if withheld else "PASS", f"{len(offered)} approved scripts are offered."
+                              + "".join(f" Withheld {name}: {reason}." for name, reason in withheld.items()),
+                              "Run quant-mcp-scripts <server.py> test, or record a new test." if withheld else None))
         request = folder / "imports-request.json"
         output = folder / "imports-result.json"
         request.write_text(json.dumps({"functions": app._functions}), encoding="utf-8")
